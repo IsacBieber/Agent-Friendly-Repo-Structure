@@ -32,7 +32,7 @@
 
 ```text
 README.md
-ENGINE.md
+main_agent_must_follow.md
 1_input/
   raw.md                    原始输入，只追加
   processed.md              R/F/I/U/M + 已处理至 + 验收计划
@@ -236,6 +236,15 @@ Main 每轮重算，不持久化为状态：
 | 人类 | `decision.md`、`materials/**` | Round、artifact、Release |
 
 宿主必须实际执行写入边界；文字权限表不是技术保证。
+
+### 8.1 Agent 身份与交接
+
+- **Main、Work、Check 必须是三个不同的执行身份**，不能由同一个 Agent 会话包办。
+- `2_tools/harness.py seal` 只允许 `--role work --agent <id>` 执行，并写 `evidence/work_agent.txt`。
+- `2_tools/harness.py evidence record` 只允许 `--role check --agent <id>` 执行；首次写入时记 `evidence/check_agent.txt`，且必须与 `work_agent` 不同。
+- `review` 生成前校验 `check_agent` 存在且不等于 `work_agent`；`check.md` / `REVIEW.md` 记录双方身份。
+- `handoff --role work|check` 生成交接单；Main 不得代跑 `seal`、`evidence record`、`check` 判定。
+- 同一账户下这是流程与审计约束，不是密码学隔离；身份写入后不得静默改写。
 
 ---
 
@@ -502,6 +511,7 @@ outcome：SUCCESS / FAILED / UNKNOWN
 - 用处理游标代替输入完整性审查；
 - 把全部历史塞给 Agent；
 - Main 修改业务 artifact 或材料；
+- Main 代跑 Work 的 `seal` 或 Check 的 `evidence record`；
 - check 修改 artifact 或 `2_tools/`；
 - work 修改目标、验收标准或 `operations.md`；
 - 用 work 自述代替独立证据；

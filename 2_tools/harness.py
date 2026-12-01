@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Harness 2.2.2 minimal deterministic runner.
 
-Implements the deterministic part of ENGINE.md:
+Implements the deterministic part of main_agent_must_follow.md:
 status / admit / seal / evidence / review / consume / release / selftest.
 
 Standard library only. See 2_tools/README.md.
@@ -51,7 +51,8 @@ def read_text(path: Path) -> str:
 
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -72,6 +73,29 @@ def parse_fields(text: str) -> dict:
 def must(cond, code, msg, details=None):
     if not cond:
         raise HarnessError(code, msg, details)
+
+
+def resolve_agent(args, role: str) -> str:
+    """Role/agent gate: Work and Check must run in dedicated subagents."""
+    agent = str(getattr(args, "agent", None) or os.environ.get("ATH_AGENT", "main")).strip()
+    got_role = str(getattr(args, "role", None) or os.environ.get("ATH_ROLE", "main")).strip().lower()
+    if agent in ("", "main", "human"):
+        raise HarnessError(91, "%s 命令必须由独立的 %s 子代理执行（--agent/ATH_AGENT）" % (role, role))
+    if got_role != role:
+        raise HarnessError(91, "%s 命令需要 --role %s（当前 %s）" % (role, role, got_role))
+    return agent
+
+
+def read_agent(rdir: Path, name: str) -> str:
+    path = rdir / "evidence" / name
+    return read_text(path).strip() if path.is_file() else "NONE"
+
+
+def record_agent(rdir: Path, name: str, agent: str) -> None:
+    path = rdir / "evidence" / name
+    previous = read_text(path).strip() if path.is_file() else "NONE"
+    must(previous in ("NONE", agent), 92, "身份冲突：%s 已是 %s，不能改为 %s" % (name, previous, agent))
+    write_atomic(path, agent + "\n")
 
 
 def round_dirs(root: Path):
@@ -389,12 +413,14 @@ def cmd_admit(args) -> dict:
 
 def cmd_seal(args) -> dict:
     root = Path(args.root).resolve()
+    agent = resolve_agent(args, "work")
     rdir = root / "3_runs" / args.round
     artifact = rdir / "artifact"
     must(artifact.is_dir(), 50, "artifact 目录不存在")
     sha, manifest = artifact_manifest(artifact, args.mode_sensitive)
     if args.write:
         write_atomic(rdir / "evidence" / "artifact.manifest", manifest)
+    record_agent(rdir, "work_agent.txt", agent)
     work_path = rdir / "work.md"
     work_sha = parse_fields(read_text(work_path)).get("artifact_sha") if work_path.is_file() else "NONE"
     return {
@@ -404,6 +430,7 @@ def cmd_seal(args) -> dict:
         "sealed": work_sha == sha,
         "manifest_written": bool(args.write),
         "manifest_sha": sha_text(manifest),
+        "work_agent": agent,
     }
 
 
@@ -418,10 +445,16 @@ def parse_operations(ops):
 
 def cmd_evidence(args) -> dict:
     root = Path(args.root).resolve()
+    agent = resolve_agent(args, "check")
     rdir = root / "3_runs" / args.round
     evidence_dir = rdir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
     index_path = evidence_dir / "index.md"
+    work_agent = read_agent(rdir, "work_agent.txt")
+    if work_agent == "NONE":
+        work_agent = "legacy-work"
+    must(agent != work_agent, 92, "Work 与 Check 必须是不同 agent（当前都是 %s）" % agent)
+    record_agent(rdir, "check_agent.txt", agent)
 
     if args.action == "record":
         must(args.output and Path(args.output).is_file(), 61, "原始输出文件不存在")
@@ -655,6 +688,10 @@ def cmd_review(args) -> dict:
              if (root / "1_input" / "processed.md").is_file() else "project",
              "rounds": len(round_dirs(root))}
     if kind in FINAL_KINDS:
+        check_agent = read_agent(rdir, "check_agent.txt")
+        work_agent = read_agent(rdir, "work_agent.txt")
+        must(check_agent != "NONE", 78, "缺少 check_agent；Check 未在独立子代理中执行")
+        must(check_agent != work_agent, 78, "Work 与 Check 必须是不同 agent（当前都是 %s）" % check_agent)
         must((rdir / "check.md").is_file(), 73, "终结型 Review 需要合法 check.md")
         verdict = parse_fields(read_text(rdir / "check.md")).get("结论")
         must(verdict in CHECK_VERDICTS, 74, "check 结论非法，不构成正式 CHECK")
@@ -901,16 +938,31 @@ def run_selftest() -> dict:
         adm = cmd_admit(argparse.Namespace(root=str(root), round="round_001"))
         results.append(("admit", adm["ok"], adm))
 
-        seal = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=True, mode_sensitive=False))
+        seal = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=True, mode_sensitive=False, agent="work-selftest", role="work"))
         results.append(("seal", seal["sealed"], seal))
+
+        try:
+            cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=False, mode_sensitive=False, agent="main", role="work"))
+            results.append(("main cannot seal", False, "未拒绝"))
+        except HarnessError as exc:
+            results.append(("main cannot seal", exc.code == 91, exc.message))
 
         cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="record", id="E1",
                                         requirement="R1", outcome="passed", command="python test_add.py",
                                         output=str(root / "3_runs/round_001/evidence/test.log"),
                                         dep=["3_runs/round_001/artifact/add.py"], tool="3_runs/round_001/artifact/add.py",
-                                        verifier="pytest", verifier_sha="NONE", env="linux/py3.11", seed="0"))
-        ver = cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="verify"))
+                                        verifier="pytest", verifier_sha="NONE", env="linux/py3.11", seed="0", agent="check-selftest", role="check"))
+        ver = cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="verify", agent="check-selftest", role="check"))
         results.append(("evidence verify", ver["ok"], ver))
+
+        try:
+            cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="verify", agent="work-selftest", role="check"))
+            results.append(("same agent cannot check", False, "未拒绝"))
+        except HarnessError as exc:
+            results.append(("same agent cannot check", exc.code == 92, exc.message))
+
+        hand = cmd_handoff(argparse.Namespace(root=str(root), role="check", round="round_001"))
+        results.append(("handoff check", hand["ok"] and hand["agent"] != "work-selftest", hand["agent"]))
 
         rev = cmd_review(argparse.Namespace(root=str(root), round="round_001", kind="PASS", operation=None))
         results.append(("review pass", rev["review_kind"] == "PASS", rev))
@@ -931,7 +983,7 @@ def run_selftest() -> dict:
 
         # seal mismatch
         (root / "3_runs/round_001/artifact/add.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-        seal2 = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=False, mode_sensitive=False))
+        seal2 = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=False, mode_sensitive=False, agent="work-selftest", role="work"))
         results.append(("seal mismatch detected", seal2["sealed"] is False, seal2))
 
         # raw prefix changes when earlier content edited
@@ -953,6 +1005,35 @@ def run_selftest() -> dict:
     return {"ok": ok, "results": [{"name": n, "ok": o, "detail": d} for n, o, d in results]}
 
 
+def cmd_handoff(args) -> dict:
+    root = Path(args.root).resolve()
+    rdir = root / "3_runs" / args.round
+    must(rdir.is_dir(), 40, "Round 不存在", {"round": args.round})
+    import secrets
+    token = secrets.token_hex(3)
+    if args.role == "work":
+        agent = "work-%s-%s" % (args.round, token)
+        prompt = (
+            "你是 Work，只改本轮 artifact，不跑 check。\n"
+            "先读 input.md、assignment.md、材料；完成后写 work.md"
+            "（完成情况/实际修改/自测/未解决事项/追溯说明）。\n"
+            "然后运行：python 2_tools/harness.py --root %s seal --round %s --role work --agent %s --write\n"
+            "返回 artifact_sha 与修改摘要。" % (root, args.round, agent)
+        )
+    else:
+        work_agent = read_agent(rdir, "work_agent.txt")
+        must(work_agent != "NONE", 79, "先由 Work 子代理执行 seal")
+        agent = "check-%s-%s" % (args.round, token)
+        prompt = (
+            "你是 Check，身份与 Work 必须不同（work_agent=%s）。\n"
+            "不要读 work.md 的自述，不要相信实施方结论；只读 input.md、assignment.md、当前候选、2_tools/。\n"
+            "自己定验证项，运行：python 2_tools/harness.py --root %s evidence --round %s --role check --agent %s record ...\n"
+            "自己判 PASS/FAIL/BLOCKED，业务失败与验证器/环境故障分开；不写 REVIEW.md / decision.md。"
+            % (work_agent, root, args.round, agent)
+        )
+    return {"ok": True, "role": args.role, "agent": agent, "prompt": prompt}
+
+
 # ---------------------------------------------------------------------------
 # CLI
 
@@ -960,6 +1041,8 @@ def run_selftest() -> dict:
 def build_parser():
     p = argparse.ArgumentParser(prog="harness.py", description="Harness 2.2.2 deterministic runner")
     p.add_argument("--root", default=".", help="workspace root")
+    p.add_argument("--agent", help="执行身份（Work/Check 子代理必须提供，或用 ATH_AGENT）")
+    p.add_argument("--role", choices=["main", "work", "check"], help="命令角色；Work/Check 必填，或用 ATH_ROLE")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status")
@@ -981,6 +1064,9 @@ def build_parser():
     sp = sub.add_parser("consume"); sp.add_argument("--stale", action="store_true")
     sub.add_parser("release")
     sub.add_parser("selftest")
+    sp = sub.add_parser("handoff")
+    sp.add_argument("--role", required=True, choices=["work", "check"])
+    sp.add_argument("--round", required=True)
     return p
 
 
@@ -1005,6 +1091,8 @@ def main(argv=None):
             result = cmd_release(args)
         elif args.command == "selftest":
             result = run_selftest()
+        elif args.command == "handoff":
+            result = cmd_handoff(args)
         else:
             raise HarnessError(2, "未知命令")
     except HarnessError as exc:

@@ -54,7 +54,9 @@ PASS / BLOCKED → 终结型 Review（异常优先）→ Human Decision
 有效且正文未变的 APPROVE → release_NNN 原子提交
 ```
 
-确定性步骤（status / admit / seal / evidence / review / consume / release / selftest）由 [2_tools/harness.py](<2_tools/harness.py>) 执行；模型只负责内容与判断。
+确定性步骤（status / admit / seal / evidence / review / consume / release / handoff / selftest）由 [2_tools/harness.py](<2_tools/harness.py>) 执行；模型只负责内容与判断。
+
+Main / Work / Check 必须是三个不同身份：`seal` 只允许 Work，`evidence record` 只允许 Check，二者身份写入 `evidence/*_agent.txt` 且必须不同；`handoff` 生成交接单。ID 冲突时程序直接拒绝。
 
 ## 关键角色
 
@@ -70,7 +72,7 @@ PASS / BLOCKED → 终结型 Review（异常优先）→ Human Decision
 
 ```text
 README.md
-ENGINE.md                  核心执行协议
+main_agent_must_follow.md                  核心执行协议
 1_input/
   raw.md                   原始输入，只追加
   processed.md             R/F/I/U/M + 已处理至 + 验收计划
@@ -155,4 +157,4 @@ python 2_tools/harness.py selftest
 
 流程：Input → Round（冻结）→ Gate ADMIT → Work（外部操作执行前审批）→ 提交 work.md 封存 → Check（身份 → 验证项 → 覆盖合成）→ 终结型 Review → Human Decision → 原子 Release。
 
-完整协议见 [ENGINE.md](ENGINE.md)。
+完整协议见 [main_agent_must_follow.md](main_agent_must_follow.md)。

@@ -66,7 +66,7 @@ input → gate → assignment + artifact → candidate_id
 
 ```text
 README.md
-ENGINE.md
+main_agent_must_follow.md
 1_input/
   raw.md
   processed.md

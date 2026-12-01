@@ -14,8 +14,9 @@ python 2_tools/harness.py --root <workspace> <command>
 |---|---|---|
 | `status` | 读取文件，推导阶段、异常与下一步动作 | 0；异常写入 JSON `anomalies` |
 | `admit --round round_NNN` | 校验 assignment 字段、R 引用、input/assignment 冻结锚点 | 0 通过；42 失败；40/41 缺文件 |
-| `seal --round round_NNN [--write] [--mode-sensitive]` | 计算 artifact 树哈希，写 manifest，核对 work 自报值 | 0；50 artifact 缺失 |
-| `evidence --round ... record ...` | 记录要求、命令、输出、依赖、工具、环境、seed，自动算 `evidence_key` | 0；61–64 输入问题 |
+| `seal --round round_NNN [--write] [--mode-sensitive]` | 计算 artifact 树哈希，写 manifest，核对 work 自报值；只允许 Work 身份 | 0；50 artifact 缺失；91/92 身份错误 |
+| `evidence --round ... record ...` | 记录要求、命令、输出、依赖、工具、环境、seed，自动算 `evidence_key`；只允许 Check 身份 | 0；61–64 输入问题；91/92 身份错误 |
+| `handoff --round ... --role work\|check` | 生成对应子代理的交接单（含建议身份与命令） | 0 |
 | `evidence --round ... verify` | 复算输出/依赖/要求哈希与 `evidence_key` | 0；65 缺索引 |
 | `evidence --round ... reuse --id E1 --key KEY` | 判断证据是否可复用 | 0 |
 | `review --round ... --kind KIND` | 生成 Review、身份字段、`review_sha` 与 PENDING decision | 0；70 存在未归档决定；73–77 条件不满足 |
@@ -26,10 +27,22 @@ python 2_tools/harness.py --root <workspace> <command>
 ```bash
 python 2_tools/harness.py --root . status
 python 2_tools/harness.py --root . admit --round round_001
-python 2_tools/harness.py --root . seal --round round_001 --write
+python 2_tools/harness.py --root . handoff --role work --round round_001
+python 2_tools/harness.py --root . seal --round round_001 --role work --agent work-001 --write
+python 2_tools/harness.py --root . handoff --role check --round round_001
 python 2_tools/harness.py --root . review --round round_001 --kind PASS
 python 2_tools/harness.py --root . consume
 ```
+
+## 角色身份
+
+`seal` 只能由 Work 子代理执行，`evidence record` 只能由 Check 子代理执行；程序把身份写入：
+
+- `3_runs/round_NNN/evidence/work_agent.txt`
+- `3_runs/round_NNN/evidence/check_agent.txt`
+
+两者必须不同；`review` 生成前会校验。交接单用 `handoff` 生成，交给独立子代理。
+同一账户下这不是密码学隔离，而是拒绝同一身份自跑并保留审计痕迹。详见 [角色与交接](../skills/agent-harness/references/roles.md)。
 
 失败时输出 JSON：`{"ok": false, "error": "...", "code": N, "details": {...}}`。模型只负责理解、实现与语义判断；程序负责确定规则。
 
