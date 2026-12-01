@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
-"""Harness 2.2.2 minimal deterministic runner.
+"""Harness deterministic engine (4 internal commands for Agents: status / check / review / decide).
 
-Implements the deterministic part of main_agent_must_follow.md:
-status / admit / seal / evidence / review / consume / release / selftest.
-
-Standard library only. See 2_tools/README.md.
+Humans interact only in chat via `/workcheck`; Agents call this script for all
+deterministic hashing, sealing, tiered verification, review rendering, and
+two-phase atomic release. Python 3.9+ standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
-from pathlib import Path
+import time
+import uuid
+from xml.etree import ElementTree
 
 PROTOCOL = "2.2.2"
-FINAL_KINDS = {"PASS", "BLOCKED_CHECK", "BLOCKED_STALL", "BLOCKED_GATE"}
-REVIEW_KINDS = FINAL_KINDS | {"ACTION_APPROVAL", "PROTOCOL_FROZEN"}
+CHECK_FINAL_KINDS = {"PASS", "BLOCKED_CHECK", "BLOCKED_STALL"}
+FINAL_KINDS = CHECK_FINAL_KINDS | {"BLOCKED_GATE"}
+REVIEW_KINDS = FINAL_KINDS | {"PROTOCOL_FROZEN"}
 CHECK_VERDICTS = {"PASS", "FAIL", "BLOCKED"}
+
+VERIFY_TOOLS = {"pytest", "junit", "ruff"}
+VERIFY_EVIDENCE_FILES = ("stdout.log", "stderr.log", "report.xml")
+TIER_RANK = {"T0_static": 0, "T1_unit": 1, "T2_integration": 2, "T3_semantic": 3}
+ORACLE_TIERS = ("O3_INDEPENDENT", "O2_PROPERTY_MUTATION", "O1_STRUCTURE", "O0_SELF_CLAIM")
 
 
 class HarnessError(Exception):
@@ -56,9 +67,57 @@ def write_text(path: Path, text: str) -> None:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    write_text(tmp, text)
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json_atomic(path: Path, value) -> None:
+    write_atomic(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+@contextmanager
+def locked(lock_path: Path):
+    """Cross-platform advisory file lock for raw/decide/release serialization."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\x00")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def parse_fields(text: str) -> dict:
@@ -70,20 +129,13 @@ def parse_fields(text: str) -> dict:
     return fields
 
 
-def must(cond, code, msg, details=None):
+def must(cond, code: int, msg: str, details=None) -> None:
     if not cond:
         raise HarnessError(code, msg, details)
 
 
-def resolve_agent(args, role: str) -> str:
-    """Role/agent gate: Work and Check must run in dedicated subagents."""
-    agent = str(getattr(args, "agent", None) or os.environ.get("ATH_AGENT", "main")).strip()
-    got_role = str(getattr(args, "role", None) or os.environ.get("ATH_ROLE", "main")).strip().lower()
-    if agent in ("", "main", "human"):
-        raise HarnessError(91, "%s 命令必须由独立的 %s 子代理执行（--agent/ATH_AGENT）" % (role, role))
-    if got_role != role:
-        raise HarnessError(91, "%s 命令需要 --role %s（当前 %s）" % (role, role, got_role))
-    return agent
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def read_agent(rdir: Path, name: str) -> str:
@@ -92,10 +144,12 @@ def read_agent(rdir: Path, name: str) -> str:
 
 
 def record_agent(rdir: Path, name: str, agent: str) -> None:
+    cleaned = agent.strip()
+    must(cleaned not in ("", "main", "human"), 91, "独立角色身份不能为 main/human 或空")
     path = rdir / "evidence" / name
     previous = read_text(path).strip() if path.is_file() else "NONE"
-    must(previous in ("NONE", agent), 92, "身份冲突：%s 已是 %s，不能改为 %s" % (name, previous, agent))
-    write_atomic(path, agent + "\n")
+    must(previous in ("NONE", cleaned), 92, f"身份冲突：{name} 已是 {previous}，不能改为 {cleaned}")
+    write_atomic(path, cleaned + "\n")
 
 
 def round_dirs(root: Path):
@@ -105,17 +159,7 @@ def round_dirs(root: Path):
     return sorted([p for p in base.iterdir() if p.is_dir() and re.fullmatch(r"round_\d{3,}", p.name)])
 
 
-def latest_round(root: Path):
-    rounds = round_dirs(root)
-    return rounds[-1] if rounds else None
-
-
-def rel(root: Path, path: Path) -> str:
-    return path.relative_to(root).as_posix()
-
-
 def raw_inputs(raw_path: Path):
-    """Return [(number_text, start_byte, end_byte)] for ## Input NNN sections."""
     data = raw_path.read_bytes()
     must(b"\r" not in data, 21, "raw.md 含 CRLF；协议要求 UTF-8 + LF")
     try:
@@ -136,16 +180,16 @@ def raw_prefix(root: Path, cursor: str) -> dict:
     raw_path = root / "1_input" / "raw.md"
     data, sections = raw_inputs(raw_path)
     nums = [s[0] for s in sections]
-    must(nums == sorted(nums) and len(nums) == len(set(nums)), 22, "raw.md Input 编号重复或乱序", {"inputs": nums})
-    must(cursor in ("000", "Input 000") or cursor in nums or cursor.replace("Input ", "") in nums,
-         23, "游标 Input 不存在于 raw.md", {"cursor": cursor, "inputs": nums})
+    num_ints = [int(n) for n in nums]
+    must(num_ints == sorted(num_ints) and len(num_ints) == len(set(num_ints)),
+         22, "raw.md Input 编号重复或乱序", {"inputs": nums})
     cur = "000" if cursor in ("000", "Input 000") else cursor.replace("Input ", "")
+    must(cur == "000" or cur in nums, 23, "游标 Input 不存在于 raw.md", {"cursor": cursor, "inputs": nums})
     if cur == "000":
         return {"cursor": "Input 000", "start": 0, "end": 0, "sha256": sha_bytes(b"")}
     idx = nums.index(cur)
     end = sections[idx][2]
-    prefix = data[:end]
-    return {"cursor": f"Input {cur}", "start": 0, "end": end, "sha256": sha_bytes(prefix)}
+    return {"cursor": f"Input {cur}", "start": 0, "end": end, "sha256": sha_bytes(data[:end])}
 
 
 def artifact_manifest(artifact: Path, mode_sensitive: bool = False) -> tuple[str, str]:
@@ -164,9 +208,32 @@ def artifact_manifest(artifact: Path, mode_sensitive: bool = False) -> tuple[str
     return sha_bytes(text.encode("utf-8")), text
 
 
+def _artifact_file_map(artifact: Path) -> dict:
+    files = {}
+    if artifact.is_dir():
+        for p in artifact.rglob("*"):
+            r = p.relative_to(artifact).as_posix()
+            if p.is_symlink():
+                files[r] = f"link:{os.readlink(p)}"
+            elif p.is_file():
+                files[r] = sha_file(p)
+    return files
+
+
+def diff_round_artifacts(rdir: Path, parent_dir: Path | None) -> dict:
+    cur = _artifact_file_map(rdir / "artifact")
+    prev = _artifact_file_map(parent_dir / "artifact") if parent_dir and parent_dir.is_dir() else {}
+    return {
+        "added": sorted(k for k in cur if k not in prev),
+        "modified": sorted(k for k in cur if k in prev and cur[k] != prev[k]),
+        "deleted": sorted(k for k in prev if k not in cur),
+    }
+
+
 def make_identity(root: Path, rdir: Path) -> dict:
     meta = parse_fields(read_text(rdir / "meta.md"))
     must(meta.get("round_id") == rdir.name, 30, "meta.round_id 与目录不一致")
+    mode_sensitive = str(meta.get("mode_sensitive", "")).strip().lower() in ("true", "yes", "1")
     input_sha = sha_file(rdir / "input.md") if (rdir / "input.md").is_file() else "NONE"
     assignment_sha = sha_file(rdir / "assignment.md") if (rdir / "assignment.md").is_file() else "NONE"
     gate_sha = meta.get("gate_sha", "NONE")
@@ -174,7 +241,11 @@ def make_identity(root: Path, rdir: Path) -> dict:
         actual = sha_file(rdir / "gate.md")
         if meta.get("gate_ref") not in (None, "NONE") and not meta.get("gate_ref", "").startswith("reused"):
             gate_sha = actual
-    artifact_sha, _ = artifact_manifest(rdir / "artifact") if (rdir / "artifact").is_dir() else ("NONE", "")
+    artifact_sha, _ = (
+        artifact_manifest(rdir / "artifact", mode_sensitive=mode_sensitive)
+        if (rdir / "artifact").is_dir()
+        else ("NONE", "")
+    )
     check_sha = sha_file(rdir / "check.md") if (rdir / "check.md").is_file() else "NONE"
     index_sha = sha_file(rdir / "evidence" / "index.md") if (rdir / "evidence" / "index.md").is_file() else "NONE"
     candidate = sha_text("|".join([PROTOCOL, rdir.name, input_sha, assignment_sha, gate_sha, artifact_sha]))
@@ -183,6 +254,7 @@ def make_identity(root: Path, rdir: Path) -> dict:
         "round_id": rdir.name,
         "round_dir": rdir,
         "meta": meta,
+        "mode_sensitive": mode_sensitive,
         "input_sha": input_sha,
         "assignment_sha": assignment_sha,
         "gate_sha": gate_sha,
@@ -201,26 +273,14 @@ def gate_block_review_id(round_id: str, input_sha: str, gate_sha: str) -> str:
     return sha_text("|".join(["gate_block", round_id, input_sha, gate_sha]))
 
 
-def action_spec_sha(operations) -> str:
-    lines = []
-    for op in operations:
-        lines.append("|".join([op["id"], op["target"], op["payload_sha"], op["idempotency_key"]]))
-    return sha_text("\n".join(sorted(lines)))
-
-
-def action_review_id(round_id: str, input_sha: str, assignment_sha: str, spec_sha: str) -> str:
-    return sha_text("|".join(["ACTION_APPROVAL", round_id, input_sha, assignment_sha, spec_sha]))
-
-
-def assignment_ids(assignment_text: str) -> dict:
-    fields = parse_fields(assignment_text)
-    active = set(re.findall(r"\bR\d+\b", assignment_text))
-    return fields, active
+def strip_html_comments(text: str) -> str:
+    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
 
 
 def processed_requirements(text: str) -> dict:
+    clean = strip_html_comments(text)
     req = {}
-    for line in text.splitlines():
+    for line in clean.splitlines():
         m = re.search(r"\[(R\d+)\]\[(ACTIVE|SUPERSEDED[^\]]*)\]\s*(.*)", line)
         if m:
             req[m.group(1)] = {
@@ -231,6 +291,42 @@ def processed_requirements(text: str) -> dict:
     return req
 
 
+def extract_unresolved_u(text: str) -> list[str]:
+    clean = strip_html_comments(text)
+    items = []
+    for line in clean.splitlines():
+        m = re.search(r"\[(U\d+)\]\[(BLOCKING|NON_BLOCKING)\]\s*(.*)", line)
+        if m:
+            items.append(f"[{m.group(1)}][{m.group(2)}] {m.group(3).strip()}")
+    return items
+
+
+def extract_failure_keys(check_text: str) -> set[str]:
+    keys = set()
+    for line in check_text.splitlines():
+        m = re.match(r"^\s*(?:-\s*)?(?:failure_key|失败\s*key)\s*[:：]\s*(.+?)\s*$", line, re.I)
+        if m:
+            raw = m.group(1).strip()
+            if raw.lower() not in ("", "none", "无", "n/a"):
+                for part in re.split(r"[,，;；]+", raw):
+                    cleaned = part.strip().strip("`")
+                    if cleaned and cleaned.lower() not in ("none", "无"):
+                        keys.add(cleaned)
+    return keys
+
+
+def extract_reject_feedback(decision_text: str) -> str:
+    m = re.search(r"(?m)^##\s*反馈\s*$", decision_text)
+    if m:
+        cleaned = decision_text[m.end():].strip()
+        if cleaned and cleaned not in ("无", "无。"):
+            return cleaned
+    single = parse_fields(decision_text).get("反馈", "").strip()
+    if single and single not in ("无", "无。"):
+        return single
+    return ""
+
+
 def evidence_key(requirement_id: str, requirement_sha: str, verifier: str, verifier_sha: str,
                  command: str, deps: dict, tool_sha: str, env: str, seed: str) -> str:
     dep_text = ",".join(f"{k}:{deps[k]}" for k in sorted(deps))
@@ -238,8 +334,501 @@ def evidence_key(requirement_id: str, requirement_sha: str, verifier: str, verif
                               command, dep_text, tool_sha, env, seed]))
 
 
+def parse_evidence_index(index_path: Path) -> list[dict]:
+    if not index_path.is_file():
+        return []
+    content = read_text(index_path)
+    blocks = re.split(r"^### ", content, flags=re.M)[1:]
+    entries = []
+    for b in blocks:
+        lines = b.splitlines()
+        eid = lines[0].strip()
+        f = {}
+        deps = {}
+        in_deps = False
+        for line in lines[1:]:
+            if line.strip() == "- dependencies：":
+                in_deps = True
+                continue
+            if in_deps and line.startswith("  - "):
+                k, _, v = line[4:].partition("：")
+                if k.strip() != "NONE" and v.strip():
+                    deps[k.strip()] = v.strip()
+                continue
+            m = re.match(r"^-\s*([A-Za-z_][A-Za-z0-9_]*)：\s*(.*)$", line)
+            if m:
+                f[m.group(1)] = m.group(2).strip()
+                in_deps = False
+        f["id"] = eid
+        f["dependencies"] = deps
+        entries.append(f)
+    return entries
+
+
+def verify_evidence_index(root: Path, rdir: Path) -> dict:
+    index_path = rdir / "evidence" / "index.md"
+    if not index_path.is_file():
+        return {"checked": 0, "ok": True, "errors": [], "index_sha": "NONE", "entries": []}
+    entries = parse_evidence_index(index_path)
+    errors = []
+    input_text = read_text(rdir / "input.md") if (rdir / "input.md").is_file() else ""
+    for f in entries:
+        eid = f["id"]
+        deps = f["dependencies"]
+        out_path = f.get("output")
+        if out_path and out_path != "NONE":
+            p = (root / out_path).resolve()
+            if not p.is_file():
+                errors.append(f"{eid}: 输出文件缺失")
+            elif sha_file(p) != f.get("output_sha256"):
+                errors.append(f"{eid}: 输出哈希不符")
+        for dep, expected in deps.items():
+            p = root / dep
+            if not p.is_file():
+                errors.append(f"{eid}: 依赖缺失 {dep}")
+            elif sha_file(p) != expected:
+                errors.append(f"{eid}: 依赖变化 {dep}")
+        if f.get("requirement_id") and f.get("requirement_sha") and input_text:
+            req_line = ""
+            for line in strip_html_comments(input_text).splitlines():
+                if f"[{f['requirement_id']}]" in line:
+                    req_line = line.strip()
+                    break
+            if req_line and sha_text(req_line) != f["requirement_sha"]:
+                errors.append(f"{eid}: 要求文本已变化")
+        key = evidence_key(
+            f.get("requirement_id", ""),
+            f.get("requirement_sha", ""),
+            f.get("verifier", ""),
+            f.get("verifier_sha", ""),
+            f.get("command", "").strip("`"),
+            deps,
+            f.get("tool_sha256", "NONE"),
+            f.get("env", ""),
+            f.get("seed", ""),
+        )
+        if f.get("evidence_key") != key:
+            errors.append(f"{eid}: evidence_key 不匹配")
+    return {
+        "checked": len(entries),
+        "ok": not errors,
+        "errors": errors,
+        "index_sha": sha_file(index_path),
+        "entries": entries,
+    }
+
+
+def lookup_ancestor_evidence(root: Path, rdir: Path, key: str) -> dict:
+    meta = parse_fields(read_text(rdir / "meta.md")) if (rdir / "meta.md").is_file() else {}
+    cur_name = meta.get("parent_round", "NONE")
+    visited = set()
+    while cur_name not in ("NONE", "") and cur_name not in visited:
+        visited.add(cur_name)
+        anc_dir = root / "3_runs" / cur_name
+        if not anc_dir.is_dir():
+            break
+        c_path = anc_dir / "check.md"
+        anc_meta = parse_fields(read_text(anc_dir / "meta.md")) if (anc_dir / "meta.md").is_file() else {}
+        verdict = parse_fields(read_text(c_path)).get("结论") if c_path.is_file() else None
+        if verdict in ("PASS", "FAIL") and (anc_dir / "evidence" / "index.md").is_file():
+            for f in parse_evidence_index(anc_dir / "evidence" / "index.md"):
+                if f.get("evidence_key") != key or f.get("outcome") != "passed":
+                    continue
+                out_p = root / f.get("output", "")
+                if not out_p.is_file() or sha_file(out_p) != f.get("output_sha256"):
+                    continue
+                deps_ok = all((root / dp).is_file() and sha_file(root / dp) == dsha for dp, dsha in f["dependencies"].items())
+                if not deps_ok:
+                    continue
+                return {
+                    "reused": True,
+                    "origin_round": cur_name,
+                    "origin_id": f["id"],
+                    "origin_output": f.get("output"),
+                    "output_sha256": f.get("output_sha256"),
+                    "oracle_tier": f.get("oracle_tier", "O3_INDEPENDENT"),
+                    "evidence_key": key,
+                }
+        cur_name = anc_meta.get("parent_round", "NONE")
+    return {"reused": False, "reason": "祖先轮次未命中可验证的 evidence_key"}
+
+
+def check_assignment_admit(root: Path, rdir: Path) -> dict:
+    meta = parse_fields(read_text(rdir / "meta.md"))
+    assignment_path = rdir / "assignment.md"
+    if not assignment_path.is_file():
+        return {"ok": False, "errors": ["缺少 assignment.md"]}
+    text = read_text(assignment_path)
+    fields = parse_fields(text)
+    errors = []
+    for key in ("input_revision", "input_sha"):
+        if key not in fields:
+            errors.append(f"缺字段：{key}")
+    for heading in ("本轮目标", "必须完成", "相关 ACTIVE Requirements"):
+        if not re.search(rf"(?m)^#{{1,6}}\s*{re.escape(heading)}", text):
+            errors.append(f"缺小节：{heading}")
+    input_sha = sha_file(rdir / "input.md") if (rdir / "input.md").is_file() else "NONE"
+    if fields.get("input_sha") not in (None, input_sha):
+        errors.append("assignment.input_sha 与 input.md 不一致")
+    if meta.get("input_sha") not in (None, input_sha):
+        errors.append("meta.input_sha 与 input.md 不一致")
+    proc_path = root / "1_input" / "processed.md"
+    proc = processed_requirements(read_text(proc_path)) if proc_path.is_file() else {}
+    active = {rid for rid, v in proc.items() if v["status"] == "ACTIVE"}
+    listed = set(re.findall(r"\bR\d+\b", strip_html_comments(text)))
+    missing = sorted(active - listed)
+    if missing:
+        errors.append("未覆盖 ACTIVE R：" + ", ".join(missing))
+    if meta.get("assignment_sha") not in (None, "NONE") and meta.get("assignment_sha") != sha_file(assignment_path):
+        errors.append("assignment_sha 与 meta 冻结锚点不一致")
+    return {"ok": not errors, "errors": errors}
+
+
 # ---------------------------------------------------------------------------
-# commands
+# Integrated verify engine (Smith's Rule funnel + O0~O3 Oracle tiering)
+
+
+def _v_require(cond, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
+def _v_strings(value, label: str, nonempty: bool = True):
+    _v_require(
+        isinstance(value, list) and all(isinstance(s, str) and s.strip() for s in value),
+        f"{label} must be a list of nonempty strings",
+    )
+    _v_require(value or not nonempty, f"{label} is empty")
+    return value
+
+
+def _v_below(root: Path, name: str) -> Path:
+    path = Path(name)
+    _v_require(not path.anchor, f"Expected a relative path: {name}")
+    resolved = (root / path).resolve()
+    _v_require(resolved != root and resolved.is_relative_to(root), f"Path leaves its scope: {name}")
+    return resolved
+
+
+def _v_load_plan(root: Path, round_dir: Path):
+    plan_bytes = (round_dir / "verification.json").read_bytes()
+    input_bytes = (round_dir / "input.md").read_bytes()
+    plan = json.loads(plan_bytes.decode("utf-8"))
+    _v_require(isinstance(plan, dict), "verification.json must be an object")
+    _v_require(isinstance(plan.get("requirements"), dict), "requirements must be an object")
+    requirements = plan["requirements"]
+    input_text = strip_html_comments(input_bytes.decode("utf-8"))
+    input_ids = re.findall(r"(?m)^-\s*\[(R[1-9][0-9]*)\](?:\[ACTIVE\])?\s+\S", input_text)
+    _v_require(
+        input_ids and len(set(input_ids)) == len(input_ids) and set(input_ids) == set(requirements),
+        "Every active R in input.md must appear once in verification.json requirements",
+    )
+    _v_require(
+        all(kind in ("behavior", "structure", "manual") for kind in requirements.values()),
+        "Requirement kinds must be behavior, structure or manual",
+    )
+
+    candidate = _v_strings(plan.get("candidate_files"), "candidate_files")
+    checks = plan.get("checks")
+    _v_require(isinstance(checks, list), "checks must be a list")
+    frozen = set()
+    check_ids = set()
+    normalized_checks = []
+    for raw_check in checks:
+        _v_require(isinstance(raw_check, dict), "Each check must be an object")
+        check = dict(raw_check)
+        name = check.get("id")
+        _v_require(
+            isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", name) and name not in check_ids,
+            "Each check needs a unique lowercase id",
+        )
+        check_ids.add(name)
+        tool = check.get("tool")
+        _v_require(isinstance(tool, str) and tool in VERIFY_TOOLS, f"Unknown tool for {name}")
+        tier = check.get("tier") or ("T0_static" if tool == "ruff" else "T1_unit")
+        _v_require(tier in TIER_RANK, f"Unknown tier for {name}: {tier}")
+        oracle_tier = check.get("oracle_tier") or ("O1_STRUCTURE" if tool == "ruff" else "O3_INDEPENDENT")
+        _v_require(oracle_tier in ORACLE_TIERS, f"Unknown oracle_tier for {name}: {oracle_tier}")
+        est_cost_ms = check.get("est_cost_ms", 1000.0)
+        _v_require(isinstance(est_cost_ms, (int, float)) and not isinstance(est_cost_ms, bool) and est_cost_ms > 0,
+                   f"{name}.est_cost_ms must be a positive number")
+        fail_rate = check.get("fail_rate", 0.5)
+        _v_require(isinstance(fail_rate, (int, float)) and not isinstance(fail_rate, bool) and 0.0 <= fail_rate <= 1.0,
+                   f"{name}.fail_rate must be between 0 and 1")
+
+        ids = _v_strings(check.get("requirements"), f"{name}.requirements")
+        allowed_kinds = ("structure",) if (tool == "ruff" or oracle_tier in ("O1_STRUCTURE", "O0_SELF_CLAIM")) else ("structure", "behavior")
+        _v_require(
+            len(set(ids)) == len(ids) and all(requirements.get(item) in allowed_kinds for item in ids),
+            f"{name} has duplicate requirements or oracle_tier {oracle_tier} cannot verify their kinds",
+        )
+        _v_require(isinstance(check.get("basis"), str) and check["basis"].strip(), f"{name} needs a basis")
+        timeout = check.get("timeout_seconds", 120)
+        _v_require(type(timeout) is int and timeout > 0, f"{name} needs a positive integer timeout")
+        frozen.update(_v_strings(check.get("inputs", []), f"{name}.inputs", nonempty=tool == "junit"))
+        if tool == "pytest":
+            frozen.update(_v_strings(check.get("tests"), f"{name}.tests"))
+        elif tool == "ruff":
+            targets = _v_strings(check.get("targets"), f"{name}.targets")
+            _v_require(all(item in candidate and Path(item).suffix in (".py", ".pyi") for item in targets),
+                       f"{name}.targets must be Python candidate files")
+        else:
+            argv = _v_strings(check.get("argv"), f"{name}.argv")
+            _v_require("{report}" not in argv[0] and sum(arg.count("{report}") for arg in argv) == 1,
+                       f"{name}.argv must use {{report}} once in the arguments")
+        check["tier"] = tier
+        check["oracle_tier"] = oracle_tier
+        check["est_cost_ms"] = float(est_cost_ms)
+        check["fail_rate"] = float(fail_rate)
+        normalized_checks.append(check)
+
+    paths = {}
+    artifact_dir = (round_dir / "artifact").resolve()
+    for name in set(candidate) | frozen:
+        path = _v_below(root, name)
+        in_artifact = path.is_relative_to(artifact_dir)
+        if name in candidate:
+            _v_require(not path.is_relative_to(round_dir) or in_artifact,
+                       f"Candidate file cannot reference round metadata/evidence: {name}")
+        else:
+            _v_require(not path.is_relative_to(round_dir), f"Frozen verification file cannot be inside round: {name}")
+        _v_require(path not in paths, f"Aliases name the same tracked file: {name}, {paths.get(path)}")
+        paths[path] = name
+    _v_require(not set(candidate) & frozen, "Candidate and frozen verification inputs must be separate files")
+    plan = dict(plan)
+    plan["checks"] = normalized_checks
+    read_identity = {"input": sha_bytes(input_bytes), "plan": sha_bytes(plan_bytes)}
+    return plan, sorted(frozen), read_identity
+
+
+def _v_fingerprint(root: Path, names: list[str]) -> dict:
+    return {name: sha_file(_v_below(root, name)) for name in sorted(set(names))}
+
+
+def _v_frozen_state(root: Path, round_dir: Path, frozen: list[str]) -> dict:
+    return {
+        "input": sha_file(round_dir / "input.md"),
+        "plan": sha_file(round_dir / "verification.json"),
+        "verifier": sha_file(Path(__file__)),
+        "verification_inputs": _v_fingerprint(root, frozen),
+    }
+
+
+def _v_junit_result(report: Path, returncode: int):
+    if not report.is_file():
+        return "CHECK_ERROR", "JUnit report missing"
+    root = ElementTree.parse(report).getroot()
+    if root.tag not in ("testsuite", "testsuites"):
+        return "CHECK_ERROR", "Unexpected JUnit root element"
+    cases = list(root.iter("testcase"))
+    counts = {tag: sum(case.find(tag) is not None for case in cases) for tag in ("error", "failure", "skipped")}
+    suites = [root, *root.findall(".//testsuite")]
+    if counts["error"] or any(int(suite.get("errors", 0)) for suite in suites):
+        return "CHECK_ERROR", "JUnit reports test or setup errors"
+    inconsistent = any(
+        not counts[tag] and any(int(suite.get(attribute, 0)) for suite in suites)
+        for tag, attribute in (("failure", "failures"), ("skipped", "skipped"))
+    )
+    if inconsistent:
+        return "CHECK_ERROR", "JUnit suite and case results disagree"
+    if returncode == 1 and counts["failure"]:
+        return "FAIL", f"{counts['failure']} test cases failed"
+    if (returncode, len(cases)) == (5, 0) or (
+        returncode == 0 and not counts["failure"] and (not cases or counts["skipped"])
+    ):
+        return "UNVERIFIED", f"{len(cases)} cases reported, {counts['skipped']} skipped"
+    if returncode == 0 and not counts["failure"]:
+        return "PASS", f"{len(cases)} test cases passed"
+    return "CHECK_ERROR", f"Exit {returncode} is inconsistent with a passing JUnit report"
+
+
+def _v_ruff_result(output: Path, returncode: int):
+    findings = read_json(output)
+    if not isinstance(findings, list):
+        return "CHECK_ERROR", "Ruff output is not a JSON list"
+    if returncode == 0 and not findings:
+        return "PASS", "Ruff reported no findings"
+    if returncode == 1 and findings:
+        return "FAIL", f"Ruff reported {len(findings)} findings"
+    return "CHECK_ERROR", f"Ruff exit {returncode} with {len(findings)} findings"
+
+
+def _v_tool_result(tool: str, folder: Path, returncode):
+    if returncode is None:
+        return "CHECK_ERROR", "Tool launch or execution failed. See stderr.log"
+    try:
+        if tool == "ruff":
+            return _v_ruff_result(folder / "stdout.log", returncode)
+        return _v_junit_result(folder / "report.xml", returncode)
+    except (OSError, ValueError, ElementTree.ParseError) as exc:
+        return "CHECK_ERROR", f"Cannot read structured tool output: {exc}"
+
+
+def _v_evidence_hashes(folder: Path) -> dict:
+    return {name: sha_file(folder / name) for name in VERIFY_EVIDENCE_FILES if (folder / name).is_file()}
+
+
+def _v_run_check(root: Path, check: dict, folder: Path) -> dict:
+    folder.mkdir()
+    tool = check["tool"]
+    report = str(folder / "report.xml")
+    if tool == "pytest":
+        command = [sys.executable, "-m", "pytest", f"--junitxml={report}", *(_v_below(root, i).as_posix() for i in check["tests"])]
+    elif tool == "ruff":
+        command = [sys.executable, "-m", "ruff", "check", "--output-format=json", "--no-cache",
+                   *(_v_below(root, i).as_posix() for i in check["targets"])]
+    else:
+        command = [arg.replace("{report}", report) for arg in check["argv"]]
+    started = time.monotonic()
+    returncode = None
+    with (folder / "stdout.log").open("wb") as stdout, (folder / "stderr.log").open("wb") as stderr:
+        try:
+            run = subprocess.run(
+                command, cwd=root, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                timeout=check.get("timeout_seconds", 120), check=False,
+            )
+            returncode = run.returncode
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            stderr.write(f"\n{type(exc).__name__}: {exc}\n".encode())
+    return {
+        "skipped": False,
+        "command": command,
+        "returncode": returncode,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "evidence": _v_evidence_hashes(folder),
+    }
+
+
+def _v_summarize(plan: dict, attempt: Path, receipt: dict) -> dict:
+    by_requirement = {item: [] for item in plan["requirements"]}
+    results = {}
+    for check in plan["checks"]:
+        name = check["id"]
+        record = receipt["checks"][name]
+        if record.get("skipped"):
+            status = "SKIPPED_SHORT_CIRCUIT"
+            note = record.get("reason", "Short-circuited after earlier tier FAIL")
+            folder_str = ""
+        else:
+            folder = _v_below(attempt, name)
+            _v_require(
+                {"stdout.log", "stderr.log"} <= record["evidence"].keys()
+                and _v_evidence_hashes(folder) == record["evidence"],
+                f"Evidence is missing or changed: {name}",
+            )
+            status, note = _v_tool_result(check["tool"], folder, record["returncode"])
+            folder_str = str(folder)
+        results[name] = {
+            "status": status,
+            "note": note,
+            "tier": check["tier"],
+            "oracle_tier": check["oracle_tier"],
+            "seconds": record.get("elapsed_seconds", 0.0),
+            "evidence": folder_str,
+        }
+        for item in check["requirements"]:
+            by_requirement[item].append(status)
+
+    requirements = {}
+    for item, statuses in by_requirement.items():
+        if not statuses:
+            status = "NEEDS_REVIEW" if plan["requirements"][item] == "manual" else "UNVERIFIED"
+        else:
+            status = next(
+                (v for v in ("FAIL", "CHECK_ERROR", "UNVERIFIED", "SKIPPED_SHORT_CIRCUIT", "PASS") if v in statuses),
+                "UNVERIFIED",
+            )
+        requirements[item] = status
+    values = set(requirements.values())
+    verdict = "FAIL" if "FAIL" in values else ("PASS" if values == {"PASS"} else "BLOCKED")
+    return {
+        "verdict": verdict,
+        "execution_order": receipt.get("execution_order", [c["id"] for c in plan["checks"]]),
+        "requirements": requirements,
+        "checks": results,
+        "receipt": str(attempt / "receipt.json"),
+    }
+
+
+def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None = None, fail_fast: bool = True) -> dict:
+    try:
+        root = root.resolve()
+        round_dir = rdir.resolve()
+        plan, frozen, read_identity = _v_load_plan(root, round_dir)
+        state = _v_frozen_state(root, round_dir, frozen)
+        _v_require(all(state[k] == v for k, v in read_identity.items()), "Input or plan changed while being read")
+        anchor = round_dir / "verification.lock.json"
+        if action == "freeze":
+            _v_require(not anchor.exists(), "verification.lock.json already exists")
+            write_json_atomic(anchor, state)
+            return {"verdict": "FROZEN", "lock": str(anchor)}
+        _v_require(read_json(anchor) == state, "Frozen input, plan, verifier or verification files changed")
+        candidate = _v_fingerprint(root, plan["candidate_files"])
+        if action == "run":
+            evidence = round_dir / "evidence"
+            evidence.mkdir(parents=True, exist_ok=True)
+            attempt_dir = Path(tempfile.mkdtemp(prefix="run-", dir=evidence))
+            ordered = sorted(
+                plan["checks"],
+                key=lambda c: (TIER_RANK[c["tier"]], -(c["fail_rate"] / c["est_cost_ms"]), c["id"]),
+            )
+            records = {}
+            failed_tier = None
+            for check in ordered:
+                rank = TIER_RANK[check["tier"]]
+                if fail_fast and failed_tier is not None and rank > failed_tier:
+                    records[check["id"]] = {
+                        "skipped": True,
+                        "reason": f"Short-circuited after business FAIL in tier rank {failed_tier}",
+                        "elapsed_seconds": 0.0,
+                        "evidence": {},
+                    }
+                    continue
+                rec = _v_run_check(root, check, attempt_dir / check["id"])
+                records[check["id"]] = rec
+                if fail_fast and not rec["skipped"]:
+                    st, _ = _v_tool_result(check["tool"], attempt_dir / check["id"], rec["returncode"])
+                    if st == "FAIL":
+                        failed_tier = rank if failed_tier is None else min(failed_tier, rank)
+            _v_require(state == _v_frozen_state(root, round_dir, frozen), "Frozen files changed during verification")
+            _v_require(candidate == _v_fingerprint(root, plan["candidate_files"]), "Candidate changed during verification")
+            receipt = {
+                "frozen": state,
+                "candidate": candidate,
+                "execution_order": [c["id"] for c in ordered],
+                "checks": records,
+            }
+            write_json_atomic(attempt_dir / "receipt.json", receipt)
+            return _v_summarize(plan, attempt_dir, receipt)
+
+        if action == "inspect":
+            _v_require(isinstance(attempt, str) and re.fullmatch(r"run-[a-z0-9_]+", attempt), "Invalid attempt name")
+            attempt_dir = _v_below(round_dir, f"evidence/{attempt}")
+            receipt = read_json(attempt_dir / "receipt.json")
+            _v_require(
+                receipt["frozen"] == state and receipt["candidate"] == candidate,
+                "Receipt does not match the current frozen plan and candidate",
+            )
+            return _v_summarize(plan, attempt_dir, receipt)
+        raise ValueError(f"Unknown verify action: {action}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"verdict": "INVALID", "error": str(exc)}
+
+
+def latest_verify_summary(root: Path, rdir: Path) -> dict | None:
+    if not (rdir / "verification.lock.json").is_file():
+        return None
+    runs = sorted(
+        (p for p in (rdir / "evidence").glob("run-*") if p.is_dir() and (p / "receipt.json").is_file()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    if not runs:
+        return {"verdict": "UNVERIFIED", "error": "verification.lock.json exists but no verify run receipt found"}
+    return run_verify_action(root, rdir, "inspect", attempt=runs[-1].name)
+
+
+# ---------------------------------------------------------------------------
+# 4 internal Agent commands: status / check / review / decide
 
 
 def cmd_status(args) -> dict:
@@ -279,8 +868,12 @@ def cmd_status(args) -> dict:
         dec = parse_fields(read_text(decision_path))
         rid = dec.get("review_id", "NONE")
         dv = dec.get("决策", dec.get("decision", "PENDING"))
-        if rid not in ("NONE", "") or dv != "PENDING":
-            out.update(stage="DECISION", next_action="consume_decision", decision=dv, review_id=rid)
+        if dv != "PENDING":
+            out.update(stage="DECISION", next_action="run_decide", decision=dv, review_id=rid)
+            return out
+        if rid not in ("NONE", ""):
+            rk = parse_fields(read_text(review_path)).get("review_kind") if review_path.is_file() else dec.get("review_kind")
+            out.update(stage="WAIT_HUMAN", next_action="wait_human_in_chat", review_id=rid, review_kind=rk)
             return out
 
     if not rounds:
@@ -295,9 +888,10 @@ def cmd_status(args) -> dict:
     gate_path = latest / "gate.md"
     gate_verdict = None
     if gate_path.is_file():
-        gate_verdict = parse_fields(read_text(gate_path)).get("结论")
+        gate_fields = parse_fields(read_text(gate_path))
+        gate_verdict = gate_fields.get("结论")
         out["gate_verdict"] = gate_verdict
-        if parse_fields(read_text(gate_path)).get("input_sha") not in (None, ident["input_sha"]):
+        if gate_fields.get("input_sha") not in (None, ident["input_sha"]):
             out["anomalies"].append("gate.input_sha 与 input.md 不一致")
     else:
         ref = meta.get("gate_ref", "NONE")
@@ -319,29 +913,37 @@ def cmd_status(args) -> dict:
     work = latest / "work.md"
     check = latest / "check.md"
     if not work.is_file():
-        if review_path.is_file():
-            rv = parse_fields(read_text(review_path)).get("review_kind")
-            if rv in FINAL_KINDS:
-                out.update(stage="WAIT_HUMAN", next_action="wait_human", review_kind=rv)
-                return out
-        # stagnation backstop derived from FAIL chain
         fail_count = 0
-        cur_round = latest
-        while cur_round is not None:
-            c = cur_round / "check.md"
-            if c.is_file():
-                cv = parse_fields(read_text(c)).get("结论")
-                if cv == "FAIL":
-                    fail_count += 1
-                else:
-                    break
-            else:
+        fail_key_chain = []
+        parent_name = meta.get("parent_round", "NONE")
+        cur_round = (root / "3_runs" / parent_name) if parent_name not in ("NONE", "") else None
+        while cur_round is not None and cur_round.is_dir():
+            c_meta = parse_fields(read_text(cur_round / "meta.md")) if (cur_round / "meta.md").is_file() else {}
+            c_input_sha = sha_file(cur_round / "input.md") if (cur_round / "input.md").is_file() else "NONE"
+            if c_input_sha != ident["input_sha"]:
                 break
-            parent = parse_fields(read_text(cur_round / "meta.md")).get("parent_round", "NONE")
-            cur_round = (root / "3_runs" / parent) if parent not in ("NONE", "") else None
+            c_path = cur_round / "check.md"
+            if not c_path.is_file():
+                break
+            c_text = read_text(c_path)
+            cv = parse_fields(c_text).get("结论")
+            if cv != "FAIL":
+                break
+            fail_count += 1
+            fail_key_chain.append(extract_failure_keys(c_text))
+            p_next = c_meta.get("parent_round", "NONE")
+            cur_round = (root / "3_runs" / p_next) if p_next not in ("NONE", "") else None
+
         out["consecutive_fail_rounds"] = fail_count
+        stall_reason = None
         if fail_count >= max_rework:
-            out.update(stage="BLOCKED_STALL", next_action="review_blocked_stall")
+            stall_reason = "max_rework"
+        elif len(fail_key_chain) >= 2 and fail_key_chain[0] and fail_key_chain[0] == fail_key_chain[1]:
+            stall_reason = "fixed_point"
+        elif len(fail_key_chain) >= 3 and fail_key_chain[0] and fail_key_chain[0] >= fail_key_chain[2]:
+            stall_reason = "oscillation_2cycle"
+        if stall_reason:
+            out.update(stage="BLOCKED_STALL", next_action="review_blocked_stall", stall_reason=stall_reason)
             return out
         out.update(stage="WORK", next_action="run_work")
         return out
@@ -360,12 +962,6 @@ def cmd_status(args) -> dict:
     if check_fields.get("artifact_sha") not in (None, ident["artifact_sha"]):
         out["anomalies"].append("check.artifact_sha 与当前 artifact 不一致")
 
-    review_kind = None
-    if review_path.is_file():
-        review_kind = parse_fields(read_text(review_path)).get("review_kind")
-    if review_kind in FINAL_KINDS:
-        out.update(stage="WAIT_HUMAN", next_action="wait_human", review_kind=review_kind)
-        return out
     if verdict == "FAIL":
         out.update(stage="REWORK", next_action="create_round")
     elif verdict == "PASS":
@@ -375,215 +971,98 @@ def cmd_status(args) -> dict:
     return out
 
 
-def cmd_admit(args) -> dict:
+def cmd_check(args) -> dict:
     root = Path(args.root).resolve()
     rdir = root / "3_runs" / args.round
     must(rdir.is_dir(), 40, "Round 不存在", {"round": args.round})
-    meta = parse_fields(read_text(rdir / "meta.md"))
-    assignment_path = rdir / "assignment.md"
-    must(assignment_path.is_file(), 41, "缺少 assignment.md")
-    text = read_text(assignment_path)
-    fields = parse_fields(text)
-    errors = []
-    for key in ("input_revision", "input_sha"):
-        if key not in fields:
-            errors.append(f"缺字段：{key}")
-    for heading in ("本轮目标", "必须完成", "相关 ACTIVE Requirements"):
-        if not re.search(rf"(?m)^#{{1,6}}\s*{re.escape(heading)}", text):
-            errors.append(f"缺小节：{heading}")
-    input_sha = sha_file(rdir / "input.md") if (rdir / "input.md").is_file() else "NONE"
-    if fields.get("input_sha") not in (None, input_sha):
-        errors.append("assignment.input_sha 与 input.md 不一致")
-    if meta.get("input_sha") not in (None, input_sha):
-        errors.append("meta.input_sha 与 input.md 不一致")
-    proc_path = root / "1_input" / "processed.md"
-    proc = processed_requirements(read_text(proc_path)) if proc_path.is_file() else {}
-    active = {rid for rid, v in proc.items() if v["status"] == "ACTIVE"}
-    listed = set(re.findall(r"\bR\d+\b", text))
-    missing = sorted(active - listed)
-    if missing:
-        errors.append("未覆盖 ACTIVE R：" + ", ".join(missing))
-    if meta.get("assignment_sha") not in (None, "NONE") and meta.get("assignment_sha") != sha_file(assignment_path):
-        errors.append("assignment_sha 与 meta 冻结锚点不一致")
-    result = {"ok": not errors, "round": args.round, "errors": errors}
-    if errors:
-        raise HarnessError(42, "assignment 准入失败", result)
-    return result
 
+    if getattr(args, "freeze", False):
+        res = run_verify_action(root, rdir, "freeze")
+        res["ok"] = res.get("verdict") == "FROZEN"
+        return res
 
-def cmd_seal(args) -> dict:
-    root = Path(args.root).resolve()
-    agent = resolve_agent(args, "work")
-    rdir = root / "3_runs" / args.round
+    if getattr(args, "reuse_key", None):
+        return lookup_ancestor_evidence(root, rdir, args.reuse_key)
+
+    if getattr(args, "work_agent", None):
+        record_agent(rdir, "work_agent.txt", args.work_agent)
+    if getattr(args, "check_agent", None):
+        work_agent = read_agent(rdir, "work_agent.txt")
+        if work_agent != "NONE":
+            must(args.check_agent.strip() != work_agent, 92,
+                 f"Work 与 Check 必须是不同身份（当前都是 {args.check_agent}）")
+        record_agent(rdir, "check_agent.txt", args.check_agent)
+
+    admit = check_assignment_admit(root, rdir)
     artifact = rdir / "artifact"
     must(artifact.is_dir(), 50, "artifact 目录不存在")
-    sha, manifest = artifact_manifest(artifact, args.mode_sensitive)
-    if args.write:
-        write_atomic(rdir / "evidence" / "artifact.manifest", manifest)
-    record_agent(rdir, "work_agent.txt", agent)
+    mode_sensitive = bool(getattr(args, "mode_sensitive", False)) or (
+        str(parse_fields(read_text(rdir / "meta.md")).get("mode_sensitive", "")).lower() in ("true", "yes", "1")
+        if (rdir / "meta.md").is_file()
+        else False
+    )
+    sha, manifest = artifact_manifest(artifact, mode_sensitive=mode_sensitive)
+    write_atomic(rdir / "evidence" / "artifact.manifest", manifest)
     work_path = rdir / "work.md"
     work_sha = parse_fields(read_text(work_path)).get("artifact_sha") if work_path.is_file() else "NONE"
-    return {
-        "round": args.round,
+    seal = {
         "artifact_sha": sha,
         "work_declared": work_sha,
-        "sealed": work_sha == sha,
-        "manifest_written": bool(args.write),
-        "manifest_sha": sha_text(manifest),
-        "work_agent": agent,
+        "sealed": work_sha in ("NONE", sha),
+        "work_agent": read_agent(rdir, "work_agent.txt"),
+        "check_agent": read_agent(rdir, "check_agent.txt"),
     }
 
+    machine = None
+    if (rdir / "verification.lock.json").is_file():
+        fail_fast = not getattr(args, "no_fail_fast", False)
+        machine = run_verify_action(root, rdir, "run", fail_fast=fail_fast)
 
-def parse_operations(ops):
-    out = []
-    for spec in ops or []:
-        parts = spec.split("|")
-        must(len(parts) == 4, 60, "operation 格式应为 id|target|payload_sha|idempotency_key", {"spec": spec})
-        out.append({"id": parts[0], "target": parts[1], "payload_sha": parts[2], "idempotency_key": parts[3]})
-    return out
-
-
-def cmd_evidence(args) -> dict:
-    root = Path(args.root).resolve()
-    agent = resolve_agent(args, "check")
-    rdir = root / "3_runs" / args.round
-    evidence_dir = rdir / "evidence"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    index_path = evidence_dir / "index.md"
-    work_agent = read_agent(rdir, "work_agent.txt")
-    if work_agent == "NONE":
-        work_agent = "legacy-work"
-    must(agent != work_agent, 92, "Work 与 Check 必须是不同 agent（当前都是 %s）" % agent)
-    record_agent(rdir, "check_agent.txt", agent)
-
-    if args.action == "record":
-        must(args.output and Path(args.output).is_file(), 61, "原始输出文件不存在")
-        out_path = Path(args.output).resolve()
-        out_sha = sha_file(out_path)
-        input_text = read_text(rdir / "input.md")
-        req_line = ""
-        for line in input_text.splitlines():
-            if f"[{args.requirement}]" in line:
-                req_line = line.strip()
-                break
-        must(req_line, 62, "在 input.md 中找不到要求", {"requirement": args.requirement})
-        req_sha = sha_text(req_line)
-        deps = {}
-        for dep in args.dep or []:
-            p = (root / dep).resolve()
-            must(p.is_file(), 63, "依赖文件不存在", {"dependency": dep})
-            deps[rel(root, p)] = sha_file(p)
-        tool_sha = sha_file((root / args.tool).resolve()) if args.tool else "NONE"
-        verifier_sha = args.verifier_sha or "NONE"
-        key = evidence_key(args.requirement, req_sha, args.verifier, verifier_sha,
-                           args.command, deps, tool_sha, args.env, args.seed)
-        block = [
-            f"### {args.id}",
-            f"- evidence_key：{key}",
-            f"- requirement_id：{args.requirement}",
-            f"- requirement_sha：{req_sha}",
-            f"- outcome：{args.outcome}",
-            f"- verifier：{args.verifier}",
-            f"- verifier_sha：{verifier_sha}",
-            f"- command：`{args.command}`",
-            f"- output：{rel(root, out_path)}",
-            f"- output_sha256：{out_sha}",
-            f"- tool_sha256：{tool_sha}",
-            f"- env：{args.env}",
-            f"- seed：{args.seed}",
-            "- dependencies：",
-        ]
-        block += [f"  - {k}：{v}" for k, v in sorted(deps.items())] or ["  - NONE"]
-        text = "\n".join(block) + "\n\n"
-        if index_path.is_file():
-            content = read_text(index_path)
-            if f"### {args.id}\n" in content:
-                raise HarnessError(64, "evidence_id 已存在", {"id": args.id})
-            write_text(index_path, content + text)
-        else:
-            write_text(index_path, "# 证据索引\n\n" + text)
-        return {"recorded": args.id, "evidence_key": key, "index_sha": sha_file(index_path)}
-
-    if args.action == "verify":
-        must(index_path.is_file(), 65, "evidence/index.md 不存在")
-        content = read_text(index_path)
-        blocks = re.split(r"^### ", content, flags=re.M)[1:]
-        errors, checked = [], 0
-        for b in blocks:
-            eid = b.splitlines()[0].strip()
-            f = {}
-            deps = {}
-            in_deps = False
-            for line in b.splitlines():
-                if line.strip() == "- dependencies：":
-                    in_deps = True
-                    continue
-                if in_deps and line.startswith("  - "):
-                    k, _, v = line[4:].partition("：")
-                    if k != "NONE":
-                        deps[k.strip()] = v.strip()
-                    continue
-                m = re.match(r"^-\s*([A-Za-z_][A-Za-z0-9_]*)：\s*(.*)$", line)
-                if m:
-                    f[m.group(1)] = m.group(2).strip()
-                    in_deps = False
-            checked += 1
-            out_path = f.get("output")
-            if out_path and out_path != "NONE":
-                p = (root / out_path).resolve()
-                if not p.is_file():
-                    errors.append(f"{eid}: 输出文件缺失")
-                elif sha_file(p) != f.get("output_sha256"):
-                    errors.append(f"{eid}: 输出哈希不符")
-            for dep, expected in deps.items():
-                p = root / dep
-                if not p.is_file():
-                    errors.append(f"{eid}: 依赖缺失 {dep}")
-                elif sha_file(p) != expected:
-                    errors.append(f"{eid}: 依赖变化 {dep}")
-            if f.get("requirement_id") and f.get("requirement_sha"):
-                input_text = read_text(rdir / "input.md")
-                req_line = ""
-                for line in input_text.splitlines():
-                    if f"[{f['requirement_id']}]" in line:
-                        req_line = line.strip()
-                        break
-                if req_line and sha_text(req_line) != f["requirement_sha"]:
-                    errors.append(f"{eid}: 要求文本已变化")
-            key = evidence_key(f.get("requirement_id", ""), f.get("requirement_sha", ""),
-                               f.get("verifier", ""), f.get("verifier_sha", ""),
-                               f.get("command", "").strip("`"), deps,
-                               f.get("tool_sha256", "NONE"), f.get("env", ""), f.get("seed", ""))
-            if f.get("evidence_key") != key:
-                errors.append(f"{eid}: evidence_key 不匹配")
-        return {"checked": checked, "ok": not errors, "errors": errors,
-                "index_sha": sha_file(index_path)}
-
-    if args.action == "reuse":
-        must(index_path.is_file(), 65, "evidence/index.md 不存在")
-        content = read_text(index_path)
-        blocks = re.split(r"^### ", content, flags=re.M)[1:]
-        for b in blocks:
-            if b.splitlines()[0].strip() != args.id:
-                continue
-            f = {}
-            for line in b.splitlines():
-                m = re.match(r"^-\s*([A-Za-z_][A-Za-z0-9_]*)：\s*(.*)$", line)
-                if m:
-                    f[m.group(1)] = m.group(2).strip()
-            if f.get("evidence_key") == args.key:
-                return {"reused": True, "id": args.id, "reason": "evidence_key 匹配"}
-            return {"reused": False, "id": args.id, "reason": "evidence_key 不匹配"}
-        raise HarnessError(66, "evidence_id 不存在", {"id": args.id})
-
-    raise HarnessError(67, "未知 evidence 动作", {"action": args.action})
+    ev = verify_evidence_index(root, rdir)
+    ok = admit["ok"] and seal["sealed"] and ev["ok"] and (machine is None or machine.get("verdict") == "PASS")
+    return {
+        "ok": ok,
+        "round": args.round,
+        "admit": admit,
+        "seal": seal,
+        "machine_verify": machine,
+        "evidence": {"checked": ev["checked"], "ok": ev["ok"], "errors": ev["errors"], "index_sha": ev["index_sha"]},
+    }
 
 
 def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> tuple[str, str]:
     meta = ident["meta"]
-    check_verdict = "NONE"
-    if (rdir / "check.md").is_file():
-        check_verdict = parse_fields(read_text(rdir / "check.md")).get("结论", "NONE")
+    check_text = read_text(rdir / "check.md") if (rdir / "check.md").is_file() else ""
+    check_fields = parse_fields(check_text) if check_text else {}
+    check_verdict = check_fields.get("结论", "NONE")
+    work_agent = read_agent(rdir, "work_agent.txt")
+    check_agent = read_agent(rdir, "check_agent.txt")
+    ev_entries = parse_evidence_index(rdir / "evidence" / "index.md")
+    ev_by_req = {}
+    for entry in ev_entries:
+        rid = entry.get("requirement_id")
+        if rid:
+            ev_by_req.setdefault(rid, []).append(entry)
+
+    machine = extra.get("machine_verify")
+    input_text = read_text(rdir / "input.md") if (rdir / "input.md").is_file() else ""
+    reqs = processed_requirements(input_text)
+    unresolved_u = extract_unresolved_u(input_text)
+    failure_keys = sorted(extract_failure_keys(check_text))
+    parent_name = meta.get("parent_round", "NONE")
+    parent_dir = (root / "3_runs" / parent_name) if parent_name not in ("NONE", "") else None
+    art_diff = diff_round_artifacts(rdir, parent_dir)
+
+    oracle_counts = {}
+    for e in ev_entries:
+        ot = e.get("oracle_tier", "O3_INDEPENDENT")
+        oracle_counts[ot] = oracle_counts.get(ot, 0) + 1
+    if machine and isinstance(machine.get("checks"), dict):
+        for cinfo in machine["checks"].values():
+            ot = cinfo.get("oracle_tier")
+            if ot:
+                oracle_counts[ot] = oracle_counts.get(ot, 0) + 1
+
     lines = [
         "# 验收",
         "",
@@ -592,7 +1071,7 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
         f"review_kind：{kind}",
         f"review_id：{extra['review_id']}",
     ]
-    if kind in FINAL_KINDS:
+    if kind in CHECK_FINAL_KINDS:
         lines += [
             f"candidate_id：{ident['candidate_id']}",
             f"candidate_round：{rdir.name}",
@@ -601,64 +1080,121 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
             f"check_sha：{ident['check_sha']}",
             f"index_sha：{ident['index_sha']}",
             f"gate_sha：{ident['gate_sha']}",
+            f"work_agent：{work_agent}",
+            f"check_agent：{check_agent}",
         ]
-    elif kind == "ACTION_APPROVAL":
+    elif kind == "BLOCKED_GATE":
         lines += [
             f"candidate_round：{rdir.name}",
             f"input_sha：{ident['input_sha']}",
-            f"assignment_sha：{ident['assignment_sha']}",
-            f"operation_spec_sha：{extra['operation_spec_sha']}",
-            f"operation_ids：{extra['operation_ids']}",
+            f"gate_sha：{ident['gate_sha']}",
+            f"work_agent：{work_agent}",
+            f"check_agent：{check_agent}",
         ]
+
+    oracle_summary = ", ".join(f"{k}:{v}" for k, v in sorted(oracle_counts.items())) or "NONE"
     lines += [
         "",
         f"自动检查：{check_verdict}",
         f"自治轮数：{extra.get('rounds', 1)}",
+        f"Oracle 分布：{oracle_summary}",
         "",
         "## 需要人工决定",
         "",
-        "无。" if kind == "PASS" else "见下方阻塞项。",
-        "",
-        "## 未验证与缺口",
-        "",
-        "- 见 check.md。",
-        "",
-        "## 风险与未解决事项",
-        "",
-        "- 见 check.md。",
+    ]
+    if kind == "PASS":
+        lines.append("- 自动检查与证据校验已通过：请直接在聊天框回复 **通过**（发布到 `5_release/`）或 **打回 + 修改意见**。")
+    elif kind == "BLOCKED_GATE":
+        gate_text = read_text(rdir / "gate.md") if (rdir / "gate.md").is_file() else ""
+        gate_missing = parse_fields(gate_text).get("未通过项", "见 gate.md 阻塞说明")
+        lines.append(f"- Gate 阻塞（`PROTOCOL_BLOCKED`）：{gate_missing}。请在聊天框直接补充说明。")
+    elif kind == "BLOCKED_STALL":
+        lines.append(f"- 触发停滞兜底：连续业务返工无收敛（failure_key: {', '.join(failure_keys) or '未标注'}），请在聊天框给出人工方向。")
+    else:
+        lines.append("- 检查被阻塞（存在未验证项、验证器或环境故障）：请在聊天框确认缺口并给出下一步指示。")
+
+    lines += ["", "## 未验证与缺口", ""]
+    gaps = []
+    if kind == "BLOCKED_GATE":
+        gaps.append("- Gate 未通过，本轮尚未进入 Work / Check。")
+    else:
+        for rid, rinfo in reqs.items():
+            if rinfo["status"] != "ACTIVE":
+                continue
+            revs = ev_by_req.get(rid, [])
+            m_st = (machine.get("requirements") or {}).get(rid) if machine else None
+            if not revs and m_st != "PASS":
+                gaps.append(f"- `{rid}` 缺少有效证据（machine={m_st or 'N/A'}）。")
+            elif any(e.get("outcome") != "passed" for e in revs):
+                bad = [f"{e['id']}({e.get('outcome')})" for e in revs if e.get("outcome") != "passed"]
+                gaps.append(f"- `{rid}` 存在非通过证据：{', '.join(bad)}。")
+        if machine and machine.get("verdict") != "PASS":
+            gaps.append(f"- 机器验证器结论 `{machine.get('verdict')}`：{machine.get('error', '')}".rstrip("："))
+        if failure_keys:
+            gaps.append(f"- 失败 key：{', '.join(failure_keys)}")
+        if check_fields.get("未通过项") not in (None, "", "无", "NONE"):
+            gaps.append(f"- Check 未通过项：{check_fields['未通过项']}")
+    lines += gaps or ["- 无未验证项或缺口。"]
+
+    lines += ["", "## 风险与未解决事项", ""]
+    lines += [f"- {u}" for u in unresolved_u] if unresolved_u else ["- 无未解决 U 事项。"]
+
+    lines += [
         "",
         "## 要求验收",
         "",
-        "| ID | 状态 | 要求 | 结果 | 关键证据（evidence_id） |",
-        "|---|---|---|---|---|",
+        "| ID | 状态 | Oracle | 要求 | 结果 | 关键证据（evidence_id / 来源） |",
+        "|---|---|---|---|---|---|",
     ]
-    input_text = read_text(rdir / "input.md")
-    for line in input_text.splitlines():
-        m = re.search(r"\[(R\d+)\]\[(ACTIVE|SUPERSEDED[^\]]*)\]\s*(.*)", line)
-        if m:
-            status = "ACTIVE" if m.group(2) == "ACTIVE" else "SUPERSEDED"
-            result = check_verdict if status == "ACTIVE" else "SUPERSEDED"
-            lines.append(f"| {m.group(1)} | {status} | {m.group(3).strip()} | {result} | 见 check.md |")
-    if kind == "ACTION_APPROVAL":
-        lines += ["", "## 待批准操作（仅 ACTION_APPROVAL）", "",
-                  "| operation_id | 目标 | payload 哈希 | 幂等键 |", "|---|---|---|---|"]
-        for op in extra["operations"]:
-            lines.append(f"| {op['id']} | {op['target']} | {op['payload_sha']} | {op['idempotency_key']} |")
+    for rid, rinfo in reqs.items():
+        status = rinfo["status"]
+        req_text = rinfo["text"].replace("|", "\\|")
+        if status != "ACTIVE":
+            lines.append(f"| {rid} | {status} | - | {req_text} | SUPERSEDED | - |")
+            continue
+        if kind == "BLOCKED_GATE":
+            lines.append(f"| {rid} | ACTIVE | - | {req_text} | 未验收：Gate 阻塞 | - |")
+            continue
+        revs = ev_by_req.get(rid, [])
+        m_st = (machine.get("requirements") or {}).get(rid) if machine else None
+        if revs:
+            oracles = sorted({e.get("oracle_tier", "O3_INDEPENDENT") for e in revs})
+            ev_desc = ", ".join(
+                f"{e['id']}({e.get('outcome')}, {e.get('origin_round', rdir.name)})" for e in revs
+            )
+            r_res = "PASS" if all(e.get("outcome") == "passed" for e in revs) else check_verdict
+        elif m_st:
+            oracles = ["verify"]
+            ev_desc = f"machine:{m_st}"
+            r_res = m_st
+        else:
+            oracles = ["NONE"]
+            ev_desc = "未登记证据"
+            r_res = check_verdict if check_verdict != "NONE" else "UNVERIFIED"
+        lines.append(f"| {rid} | ACTIVE | {'/'.join(oracles)} | {req_text} | {r_res} | {ev_desc} |")
+
     lines += [
         "",
         "## 关键变化",
-        "- 见 check.md / work.md。",
+        "",
+        f"- 新增文件（{len(art_diff['added'])}）：{', '.join(art_diff['added']) if art_diff['added'] else '无'}",
+        f"- 修改文件（{len(art_diff['modified'])}）：{', '.join(art_diff['modified']) if art_diff['modified'] else '无'}",
+        f"- 删除文件（{len(art_diff['deleted'])}）：{', '.join(art_diff['deleted']) if art_diff['deleted'] else '无'}",
         "",
         "## 验证阶段、判定依据与复用",
-        "- 身份与封存：由 harness seal 校验。",
-        "- 验证项执行/复用：见 evidence/index.md。",
-        "- 覆盖合成：见 check.md。",
+        "",
+        f"- 身份与封存：work_agent=`{work_agent}`，check_agent=`{check_agent}`，artifact_sha=`{ident['artifact_sha'][:16]}...`。",
+        f"- 证据条目数：{len(ev_entries)}（跨轮复用 {sum(1 for e in ev_entries if e.get('origin_round', rdir.name) != rdir.name)} 项）。",
+    ]
+    if machine:
+        lines.append(f"- 机器验证漏斗：verdict=`{machine.get('verdict')}`，顺序=`{' -> '.join(machine.get('execution_order', []))}`。")
+    lines += [
         "",
         "## 追溯",
-        f"最终检查：`3_runs/{rdir.name}/check.md`",
-        f"证据索引：`3_runs/{rdir.name}/evidence/index.md`",
-        f"操作记录：`3_runs/{rdir.name}/operations.md`（如存在）",
-        "归档历史：`4_review/history/`",
+        "",
+        f"- 最终检查：`3_runs/{rdir.name}/check.md`",
+        f"- 证据索引：`3_runs/{rdir.name}/evidence/index.md`",
+        "- 归档历史：`4_review/history/`",
         "",
     ]
     body = "\n".join(lines)
@@ -684,33 +1220,48 @@ def cmd_review(args) -> dict:
     ident = make_identity(root, rdir)
     kind = args.kind
     must(kind in REVIEW_KINDS, 72, "非法 review_kind", {"kind": kind})
-    extra = {"project": parse_fields(read_text(root / "1_input" / "processed.md")).get("# 项目", "project")
-             if (root / "1_input" / "processed.md").is_file() else "project",
-             "rounds": len(round_dirs(root))}
-    if kind in FINAL_KINDS:
-        check_agent = read_agent(rdir, "check_agent.txt")
-        work_agent = read_agent(rdir, "work_agent.txt")
-        must(check_agent != "NONE", 78, "缺少 check_agent；Check 未在独立子代理中执行")
-        must(check_agent != work_agent, 78, "Work 与 Check 必须是不同 agent（当前都是 %s）" % check_agent)
-        must((rdir / "check.md").is_file(), 73, "终结型 Review 需要合法 check.md")
-        verdict = parse_fields(read_text(rdir / "check.md")).get("结论")
-        must(verdict in CHECK_VERDICTS, 74, "check 结论非法，不构成正式 CHECK")
-        rid = final_review_id(kind, ident["candidate_id"], ident["check_sha"], ident["index_sha"])
-        extra["review_id"] = rid
-        if kind == "BLOCKED_GATE":
-            pass
-    elif kind == "BLOCKED_GATE":
+
+    proc_path = root / "1_input" / "processed.md"
+    project = "project"
+    if proc_path.is_file():
+        m = re.search(r"(?m)^#\s*项目\s*[:：]\s*(.+?)\s*$", read_text(proc_path))
+        if m:
+            project = m.group(1)
+    extra = {"project": project, "rounds": len(round_dirs(root)), "machine_verify": None}
+
+    if kind == "BLOCKED_GATE":
         must((rdir / "gate.md").is_file(), 75, "Gate 阻塞 Review 需要 gate.md")
         must(parse_fields(read_text(rdir / "gate.md")).get("结论") == "PROTOCOL_BLOCKED", 76, "Gate 不是 PROTOCOL_BLOCKED")
         rid = gate_block_review_id(rdir.name, ident["input_sha"], ident["gate_sha"])
         extra["review_id"] = rid
-    else:  # ACTION_APPROVAL
-        ops = parse_operations(args.operation)
-        must(ops, 77, "ACTION_APPROVAL 需要至少一个 --operation")
-        spec = action_spec_sha(ops)
-        rid = action_review_id(rdir.name, ident["input_sha"], ident["assignment_sha"], spec)
-        extra.update(review_id=rid, operation_spec_sha=spec,
-                     operation_ids=",".join(o["id"] for o in ops), operations=ops)
+    else:
+        check_agent = read_agent(rdir, "check_agent.txt")
+        work_agent = read_agent(rdir, "work_agent.txt")
+        if work_agent != "NONE" and check_agent != "NONE":
+            must(check_agent != work_agent, 78, f"Work 与 Check 必须是不同身份（当前都是 {check_agent}）")
+        must((rdir / "check.md").is_file(), 73, "终结型 Review 需要合法 check.md")
+        check_fields = parse_fields(read_text(rdir / "check.md"))
+        verdict = check_fields.get("结论")
+        must(verdict in CHECK_VERDICTS, 74, "check 结论非法，不构成正式 CHECK")
+        if kind == "PASS":
+            must(verdict == "PASS", 74, "生成 PASS Review 要求 check.md 结论为 PASS", {"check_verdict": verdict})
+            meta = ident["meta"]
+            if meta.get("assignment_sha") not in (None, "NONE"):
+                must(meta["assignment_sha"] == ident["assignment_sha"], 74, "assignment_sha 与 meta 冻结锚点不一致")
+            if check_fields.get("artifact_sha") not in (None, "NONE"):
+                must(check_fields["artifact_sha"] == ident["artifact_sha"], 74, "check.artifact_sha 与当前 artifact 不一致")
+            ev_check = verify_evidence_index(root, rdir)
+            must(ev_check["ok"], 74, "evidence/index.md 校验失败，拒绝生成 PASS Review", {"errors": ev_check["errors"]})
+            machine = latest_verify_summary(root, rdir)
+            extra["machine_verify"] = machine
+            if machine is not None:
+                must(machine.get("verdict") == "PASS", 74,
+                     "机器验证未通过，拒绝生成 PASS Review", {"machine_verdict": machine.get("verdict"), "error": machine.get("error")})
+        else:
+            extra["machine_verify"] = latest_verify_summary(root, rdir)
+        rid = final_review_id(kind, ident["candidate_id"], ident["check_sha"], ident["index_sha"])
+        extra["review_id"] = rid
+
     body, review_sha = review_body(kind, root, rdir, ident, extra)
     write_atomic(root / "4_review" / "REVIEW.md", body)
     decision = [
@@ -719,11 +1270,11 @@ def cmd_review(args) -> dict:
         f"review_kind：{kind}",
         f"review_id：{rid}",
         f"review_sha：{review_sha}",
-        f"operation_ids：{extra.get('operation_ids', 'NONE')}",
+        "operation_ids：NONE",
         "",
         "决策：PENDING",
         "",
-        "允许值：PENDING / APPROVE / REJECT / APPROVE_ACTION",
+        "允许值：PENDING / APPROVE / REJECT",
         "",
         "## 反馈",
         "",
@@ -731,109 +1282,52 @@ def cmd_review(args) -> dict:
         "",
     ]
     write_atomic(root / "4_review" / "decision.md", "\n".join(decision))
-    return {"review_id": rid, "review_sha": review_sha, "review_kind": kind}
+    return {"review_id": rid, "review_sha": review_sha, "review_kind": kind, "review_path": "4_review/REVIEW.md"}
 
 
-def archive_review(root: Path, rid: str, outcome: str, extra_lines=None) -> Path:
+def claim_review(root: Path, rid: str) -> tuple[Path, str]:
     hist = root / "4_review" / "history" / rid
     hist.mkdir(parents=True, exist_ok=True)
     review_path = root / "4_review" / "REVIEW.md"
     if review_path.is_file() and not (hist / "REVIEW.md").exists():
         shutil.copy2(review_path, hist / "REVIEW.md")
     decision_path = root / "4_review" / "decision.md"
-    if decision_path.is_file() and not (hist / "decision.claimed.md").exists():
-        shutil.move(str(decision_path), hist / "decision.claimed.md")
-    lines = [f"outcome：{outcome}", f"archived_at：{args_now()}"]
+    claimed_path = hist / "decision.claimed.md"
+    if decision_path.is_file() and not claimed_path.exists():
+        shutil.move(str(decision_path), claimed_path)
+    must(claimed_path.is_file(), 80, "缺少 decision.claimed.md")
+    return hist, sha_file(claimed_path)
+
+
+def finalize_outcome(hist: Path, outcome: str, extra_lines=None) -> None:
+    lines = [f"outcome：{outcome}", f"archived_at：{utc_now()}"]
     if extra_lines:
         lines += extra_lines
     write_atomic(hist / "outcome.md", "\n".join(lines) + "\n")
-    return hist
-
-
-def args_now() -> str:
-    import datetime
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def reset_review_entry(root: Path) -> None:
     write_atomic(root / "4_review" / "REVIEW.md", "# 验收\n\n（当前无候选）\n")
-    write_atomic(root / "4_review" / "decision.md",
-                 "# 人工决策\n\nreview_kind：NONE\nreview_id：NONE\nreview_sha：NONE\n"
-                 "operation_ids：NONE\n\n决策：PENDING\n\n允许值：PENDING / APPROVE / REJECT / APPROVE_ACTION\n\n## 反馈\n\n无。\n")
+    write_atomic(
+        root / "4_review" / "decision.md",
+        "# 人工决策\n\nreview_kind：NONE\nreview_id：NONE\nreview_sha：NONE\n"
+        "operation_ids：NONE\n\n决策：PENDING\n\n允许值：PENDING / APPROVE / REJECT\n\n## 反馈\n\n无。\n",
+    )
 
 
-def cmd_consume(args) -> dict:
-    root = Path(args.root).resolve()
-    decision_path = root / "4_review" / "decision.md"
-    must(decision_path.is_file(), 80, "decision.md 不存在")
-    dec = parse_fields(read_text(decision_path))
-    rid = dec.get("review_id", "NONE")
-    dv = dec.get("决策", dec.get("decision", "PENDING"))
-    if rid in ("NONE", "") or dv == "PENDING":
-        if not args.stale:
-            return {"consumed": False, "reason": "PENDING"}
-    if args.stale:
-        archive_review(root, rid if rid not in ("NONE", "") else "stale_" + args_now().replace(":", "-"),
-                       "STALE", ["reason：manual stale"])
-        reset_review_entry(root)
-        return {"consumed": True, "outcome": "STALE"}
-
-    review_path = root / "4_review" / "REVIEW.md"
-    must(review_path.is_file(), 81, "REVIEW.md 不存在")
-    review_sha = sha_file(review_path)
-    must(dec.get("review_sha") == review_sha, 82, "review_sha 与正文不一致")
-    kind = dec.get("review_kind")
-    must(kind in REVIEW_KINDS, 83, "非法 review_kind")
-
-    rdir = None
-    review_fields = parse_fields(read_text(review_path))
+def _find_round_for_review(root: Path, kind: str, rid: str) -> Path:
     for c in round_dirs(root):
         ident = make_identity(root, c)
         if kind == "BLOCKED_GATE":
             if gate_block_review_id(c.name, ident["input_sha"], ident["gate_sha"]) == rid:
-                rdir = c
-                break
-        elif kind == "ACTION_APPROVAL":
-            spec = review_fields.get("operation_spec_sha", "NONE")
-            if action_review_id(c.name, ident["input_sha"], ident["assignment_sha"], spec) == rid:
-                rdir = c
-                break
-        elif kind in FINAL_KINDS:
+                return c
+        elif kind in CHECK_FINAL_KINDS:
             if final_review_id(kind, ident["candidate_id"], ident["check_sha"], ident["index_sha"]) == rid:
-                rdir = c
-                break
-    must(rdir is not None, 84, "无法从当前 Round 重算 review_id", {"review_id": rid})
-    ident = make_identity(root, rdir)
+                return c
+    raise HarnessError(84, "无法从当前 Round 重算 review_id", {"review_id": rid})
 
-    if dv == "APPROVE_ACTION":
-        must(kind == "ACTION_APPROVAL", 89, "APPROVE_ACTION 只用于 ACTION_APPROVAL")
-        must(review_fields.get("operation_ids") == dec.get("operation_ids"), 90, "operation_ids 与 Review 不一致")
-        archive_review(root, rid, "APPROVED_ACTION", [f"operation_ids：{dec.get('operation_ids', 'NONE')}"])
-        reset_review_entry(root)
-        return {"consumed": True, "outcome": "APPROVED_ACTION"}
 
-    if dv == "REJECT":
-        feedback = dec.get("反馈", "")
-        raw_path = root / "1_input" / "raw.md"
-        data = read_text(raw_path)
-        nums = [int(n) for n in re.findall(r"^## Input (\d{3,})$", data, re.M)]
-        nxt = (max(nums) + 1) if nums else 1
-        addition = f"\n## Input {nxt:03d}\n\n{feedback.strip()}\n"
-        write_atomic(raw_path, data.rstrip("\n") + "\n" + addition)
-        archive_review(root, rid, "REJECTED", [f"feedback_input：Input {nxt:03d}"])
-        reset_review_entry(root)
-        return {"consumed": True, "outcome": "REJECTED", "new_input": f"Input {nxt:03d}"}
-
-    if dv == "APPROVE_ACTION":
-        archive_review(root, rid, "APPROVED_ACTION", [f"operation_ids：{dec.get('operation_ids', 'NONE')}"])
-        reset_review_entry(root)
-        return {"consumed": True, "outcome": "APPROVED_ACTION"}
-
-    must(dv == "APPROVE", 85, "未知 decision", {"decision": dv})
-    must(kind == "PASS", 86, "只有 PASS Review 可以 APPROVE")
-    check = parse_fields(read_text(rdir / "check.md"))
-    must(check.get("结论") == "PASS", 87, "check 不是 PASS")
-    meta = ident["meta"]
+def _check_input_freshness(root: Path) -> None:
     cursor = "000"
     proc = parse_fields(read_text(root / "1_input" / "processed.md"))
     m = re.search(r"(\d{3,})", proc.get("已处理至", "Input 000"))
@@ -842,8 +1336,23 @@ def cmd_consume(args) -> dict:
     raw_max = max([int(n) for n in re.findall(r"^## Input (\d{3,})$", read_text(root / "1_input" / "raw.md"), re.M)] or [0])
     must(int(cursor) == raw_max, 88, "存在未处理新输入，拒绝发布", {"cursor": cursor, "raw_max": raw_max})
 
+
+def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: str, decision_sha: str, rdir: Path) -> dict:
+    _check_input_freshness(root)
+    ident = make_identity(root, rdir)
+    check = parse_fields(read_text(rdir / "check.md"))
+    must(check.get("结论") == "PASS", 87, "check 不是 PASS")
+
     rel_dir = root / "5_release"
     rel_dir.mkdir(exist_ok=True)
+    for existing in sorted(rel_dir.glob("release_*")):
+        if existing.is_dir() and (existing / "meta.md").is_file():
+            if parse_fields(read_text(existing / "meta.md")).get("review_id") == rid:
+                rel_name = existing.name
+                finalize_outcome(hist, "APPROVED", [f"release：5_release/{rel_name}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}"])
+                reset_review_entry(root)
+                return {"consumed": True, "outcome": "APPROVED", "release": f"5_release/{rel_name}", "vsa": f"5_release/{rel_name}/vsa.json"}
+
     nums = [int(p.name.split("_")[1]) for p in rel_dir.iterdir() if p.is_dir() and re.fullmatch(r"release_\d{3,}", p.name)]
     rel_name = f"release_{(max(nums) + 1) if nums else 1:03d}"
     tmp = rel_dir / (rel_name + ".tmp")
@@ -855,6 +1364,8 @@ def cmd_consume(args) -> dict:
             shutil.copytree(item, tmp / "artifact" / item.name)
         else:
             shutil.copy2(item, tmp / "artifact" / item.name)
+
+    released_at = utc_now()
     meta_lines = [
         f"release_id：{rel_name}",
         f"review_id：{rid}",
@@ -864,235 +1375,191 @@ def cmd_consume(args) -> dict:
         f"artifact_sha：{ident['artifact_sha']}",
         f"check_sha：{ident['check_sha']}",
         f"gate_sha：{ident['gate_sha']}",
-        f"decision_sha：{sha_file(decision_path)}",
+        f"decision_sha：{decision_sha}",
         f"review_sha：{review_sha}",
-        f"released_at：{args_now()}",
+        f"released_at：{released_at}",
     ]
     write_atomic(tmp / "meta.md", "# Release\n\n" + "\n".join(meta_lines) + "\n")
+
+    ev_entries = parse_evidence_index(rdir / "evidence" / "index.md")
+    oracle_tiers = sorted({e.get("oracle_tier", "O3_INDEPENDENT") for e in ev_entries})
+    reqs_covered = sorted({e["requirement_id"] for e in ev_entries if e.get("requirement_id") and e.get("outcome") == "passed"})
+    vsa = {
+        "vsa_version": "1.0",
+        "protocol_version": PROTOCOL,
+        "release_id": rel_name,
+        "review_id": rid,
+        "candidate_id": ident["candidate_id"],
+        "candidate_round": rdir.name,
+        "input_sha": ident["input_sha"],
+        "artifact_sha": ident["artifact_sha"],
+        "check_sha": ident["check_sha"],
+        "index_sha": ident["index_sha"],
+        "gate_sha": ident["gate_sha"],
+        "decision_sha": decision_sha,
+        "review_sha": review_sha,
+        "work_agent": read_agent(rdir, "work_agent.txt"),
+        "check_agent": read_agent(rdir, "check_agent.txt"),
+        "oracle_tiers": oracle_tiers,
+        "requirements_covered": reqs_covered,
+        "released_at": released_at,
+    }
+    write_json_atomic(tmp / "vsa.json", vsa)
+
+    _check_input_freshness(root)
     os.replace(tmp, rel_dir / rel_name)
-    archive_review(root, rid, "APPROVED", [f"release：5_release/{rel_name}"])
+    finalize_outcome(
+        hist,
+        "APPROVED",
+        [f"release：5_release/{rel_name}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}"],
+    )
     reset_review_entry(root)
-    return {"consumed": True, "outcome": "APPROVED", "release": f"5_release/{rel_name}"}
+    return {"consumed": True, "outcome": "APPROVED", "release": f"5_release/{rel_name}", "vsa": f"5_release/{rel_name}/vsa.json"}
 
 
-def cmd_release(args) -> dict:
+def cmd_decide(args) -> dict:
     root = Path(args.root).resolve()
-    return cmd_consume(argparse.Namespace(root=str(root), stale=False))
+    with locked(root / "2_tools" / ".harness.lock"):
+        # 1. Auto-recover any interrupted claimed APPROVE transaction first
+        hist_root = root / "4_review" / "history"
+        if hist_root.is_dir():
+            for hist in sorted(hist_root.iterdir()):
+                if not hist.is_dir() or (hist / "outcome.md").is_file():
+                    continue
+                claimed = hist / "decision.claimed.md"
+                rev_copy = hist / "REVIEW.md"
+                if not claimed.is_file() or not rev_copy.is_file():
+                    continue
+                dec = parse_fields(read_text(claimed))
+                if dec.get("决策", dec.get("decision", "PENDING")) == "APPROVE":
+                    rid = dec.get("review_id", hist.name)
+                    review_sha = sha_file(rev_copy)
+                    must(dec.get("review_sha") == review_sha, 82, "已 claim 的 review_sha 与正文不一致")
+                    must(dec.get("review_kind") == "PASS", 86, "只有 PASS Review 可以 APPROVE")
+                    rdir = _find_round_for_review(root, "PASS", rid)
+                    return _execute_release_from_claim(root, hist, rid, review_sha, sha_file(claimed), rdir)
+
+        decision_path = root / "4_review" / "decision.md"
+        must(decision_path.is_file(), 80, "decision.md 不存在")
+        dec_text = read_text(decision_path)
+        dec = parse_fields(dec_text)
+        rid = dec.get("review_id", "NONE")
+
+        # 2. If invoked from chat with --action, write user's decision into decision.md cleanly
+        action = getattr(args, "action", None)
+        if action == "stale":
+            target_rid = rid if rid not in ("NONE", "") else "stale_" + utc_now().replace(":", "-")
+            hist, dec_sha = claim_review(root, target_rid)
+            finalize_outcome(hist, "STALE", ["reason：stale", f"decision_sha：{dec_sha}"])
+            reset_review_entry(root)
+            return {"consumed": True, "outcome": "STALE"}
+
+        if action in ("approve", "reject"):
+            must(rid not in ("NONE", ""), 80, "当前没有待决定的 Review")
+            fb = (getattr(args, "feedback", None) or "").strip() or "无。"
+            new_dec = [
+                "# 人工决策",
+                "",
+                f"review_kind：{dec.get('review_kind', 'NONE')}",
+                f"review_id：{rid}",
+                f"review_sha：{dec.get('review_sha', 'NONE')}",
+                f"operation_ids：{dec.get('operation_ids', 'NONE')}",
+                "",
+                f"决策：{action.upper()}",
+                "",
+                "允许值：PENDING / APPROVE / REJECT",
+                "",
+                "## 反馈",
+                "",
+                fb,
+                "",
+            ]
+            dec_text = "\n".join(new_dec)
+            write_atomic(decision_path, dec_text)
+            dec = parse_fields(dec_text)
+
+        dv = dec.get("决策", dec.get("decision", "PENDING"))
+        if rid in ("NONE", "") or dv == "PENDING":
+            return {"consumed": False, "reason": "PENDING"}
+
+        must(not (root / "4_review" / "history" / rid / "outcome.md").is_file(), 88, "该 review_id 已被消费", {"review_id": rid})
+        review_path = root / "4_review" / "REVIEW.md"
+        must(review_path.is_file(), 81, "REVIEW.md 不存在")
+        review_sha = sha_file(review_path)
+        must(dec.get("review_sha") == review_sha, 82, "review_sha 与正文不一致")
+        kind = dec.get("review_kind")
+        must(kind in REVIEW_KINDS, 83, "非法 review_kind")
+        rdir = _find_round_for_review(root, kind, rid)
+
+        if dv == "REJECT":
+            feedback = extract_reject_feedback(dec_text)
+            quoted = "\n".join(f"> {line}" if line else ">" for line in (feedback or "（无补充说明）").splitlines())
+            raw_path = root / "1_input" / "raw.md"
+            data = read_text(raw_path)
+            nums = [int(n) for n in re.findall(r"^## Input (\d{3,})$", data, re.M)]
+            nxt = (max(nums) + 1) if nums else 1
+            addition = f"\n## Input {nxt:03d}\n\n来源：decision:{rid}\n\n{quoted}\n"
+            hist, dec_sha = claim_review(root, rid)
+            write_atomic(raw_path, data.rstrip("\n") + "\n" + addition)
+            finalize_outcome(
+                hist,
+                "REJECTED",
+                [f"feedback_input：Input {nxt:03d}", f"decision_sha：{dec_sha}", f"review_sha：{review_sha}"],
+            )
+            reset_review_entry(root)
+            return {"consumed": True, "outcome": "REJECTED", "new_input": f"Input {nxt:03d}"}
+
+        must(dv == "APPROVE", 85, "未知 decision", {"decision": dv})
+        must(kind == "PASS", 86, "只有 PASS Review 可以 APPROVE")
+        _check_input_freshness(root)
+        hist, dec_sha = claim_review(root, rid)
+        return _execute_release_from_claim(root, hist, rid, review_sha, dec_sha, rdir)
 
 
 # ---------------------------------------------------------------------------
-# selftest
-
-
-def make_fixture(root: Path) -> None:
-    (root / "1_input" / "materials").mkdir(parents=True)
-    (root / "3_runs").mkdir()
-    (root / "4_review").mkdir()
-    write_text(root / "1_input" / "raw.md", "# 原始输入\n\n## Input 001\n\n实现一个加法函数。\n")
-    write_text(root / "1_input" / "processed.md",
-               "# 项目：selftest\n\n已处理至：Input 001\n最大业务返工轮数：3\n\n"
-               "## 明确要求\n- [R1][ACTIVE] 加法函数返回正确结果。来源：Input 001\n")
-    rdir = root / "3_runs" / "round_001"
-    (rdir / "artifact").mkdir(parents=True)
-    (rdir / "evidence").mkdir()
-    write_text(rdir / "artifact" / "add.py", "def add(a, b):\n    return a + b\n")
-    write_text(rdir / "input.md", read_text(root / "1_input" / "processed.md"))
-    input_sha = sha_file(rdir / "input.md")
-    artifact_sha, _ = artifact_manifest(rdir / "artifact")
-    write_text(rdir / "meta.md",
-               "# Round 001\n\nprotocol_version：2.2.2\nround_id：round_001\nparent_round：NONE\n"
-               f"created_reason：selftest\ninput_revision：Input 001\ninput_sha：{input_sha}\n"
-               f"assignment_sha：NONE\ngate_ref：round_001\ngate_sha：NONE\n")
-    write_text(rdir / "assignment.md",
-               "# 本轮任务\n\ninput_revision：Input 001\n"
-               f"input_sha：{input_sha}\n\n## 本轮目标\n实现 add。\n\n## 必须完成\n- add 返回正确\n\n"
-               "## 相关 ACTIVE Requirements\n- R1\n\n## 必须保持\n- 无\n\n## 完成条件\n- 测试通过\n")
-    write_text(rdir / "gate.md",
-               "# Main Gate\n\nprotocol_version：2.2.2\nround_id：round_001\n"
-               f"input_revision：Input 001\ninput_sha：{input_sha}\nraw_prefix_sha：{raw_prefix(root, '001')['sha256']}\n"
-               "结论：ADMIT\nassignment_review：N/A\nassignment_sha：NONE\n")
-    gate_sha = sha_file(rdir / "gate.md")
-    meta = read_text(rdir / "meta.md").replace("assignment_sha：NONE", f"assignment_sha：{sha_file(rdir / 'assignment.md')}")
-    meta = meta.replace("gate_sha：NONE", f"gate_sha：{gate_sha}")
-    write_text(rdir / "meta.md", meta)
-    write_text(rdir / "work.md",
-               f"# Work\n\nRound：round_001\ninput_sha：{input_sha}\n\n## 完成情况\n完成\n\n"
-               f"## 实际修改\n- add.py — 新增 — R1\n\n## 自测\n- python -c — OK\n\nartifact_sha：{artifact_sha}\n")
-    out = root / "3_runs" / "round_001" / "evidence" / "test.log"
-    write_text(out, "add tests: 1 passed\n")
-    write_text(rdir / "check.md",
-               f"# Check\n\nRound：round_001\ninput_sha：{input_sha}\nartifact_sha：{artifact_sha}\n"
-               f"index_sha：NONE\n\n执行层级：identity/items/coverage\n结论：PASS\n\n"
-               "未通过项：无\n\nRequirements 覆盖：R1 PASS\n\n验证结果：见 evidence\n")
-
-
-def run_selftest() -> dict:
-    results = []
-    with tempfile.TemporaryDirectory(prefix="harness-selftest-") as td:
-        root = Path(td) / "workspace"
-        make_fixture(root)
-
-        st = cmd_status(argparse.Namespace(root=str(root)))
-        results.append(("status init", st.get("stage") == "REVIEW", st))
-
-        adm = cmd_admit(argparse.Namespace(root=str(root), round="round_001"))
-        results.append(("admit", adm["ok"], adm))
-
-        seal = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=True, mode_sensitive=False, agent="work-selftest", role="work"))
-        results.append(("seal", seal["sealed"], seal))
-
-        try:
-            cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=False, mode_sensitive=False, agent="main", role="work"))
-            results.append(("main cannot seal", False, "未拒绝"))
-        except HarnessError as exc:
-            results.append(("main cannot seal", exc.code == 91, exc.message))
-
-        cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="record", id="E1",
-                                        requirement="R1", outcome="passed", command="python test_add.py",
-                                        output=str(root / "3_runs/round_001/evidence/test.log"),
-                                        dep=["3_runs/round_001/artifact/add.py"], tool="3_runs/round_001/artifact/add.py",
-                                        verifier="pytest", verifier_sha="NONE", env="linux/py3.11", seed="0", agent="check-selftest", role="check"))
-        ver = cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="verify", agent="check-selftest", role="check"))
-        results.append(("evidence verify", ver["ok"], ver))
-
-        try:
-            cmd_evidence(argparse.Namespace(root=str(root), round="round_001", action="verify", agent="work-selftest", role="check"))
-            results.append(("same agent cannot check", False, "未拒绝"))
-        except HarnessError as exc:
-            results.append(("same agent cannot check", exc.code == 92, exc.message))
-
-        hand = cmd_handoff(argparse.Namespace(root=str(root), role="check", round="round_001"))
-        results.append(("handoff check", hand["ok"] and hand["agent"] != "work-selftest", hand["agent"]))
-
-        rev = cmd_review(argparse.Namespace(root=str(root), round="round_001", kind="PASS", operation=None))
-        results.append(("review pass", rev["review_kind"] == "PASS", rev))
-
-        # decision overwrite guard
-        dec_path = root / "4_review" / "decision.md"
-        dec_text = read_text(dec_path).replace("决策：PENDING", "决策：APPROVE")
-        write_text(dec_path, dec_text)
-        try:
-            cmd_review(argparse.Namespace(root=str(root), round="round_001", kind="PASS", operation=None))
-            results.append(("decision overwrite guard", False, "未拒绝"))
-        except HarnessError as exc:
-            results.append(("decision overwrite guard", exc.code == 70, exc.message))
-
-        cons = cmd_consume(argparse.Namespace(root=str(root), stale=False))
-        results.append(("consume approve", cons.get("outcome") == "APPROVED" and
-                        (root / "5_release" / "release_001" / "meta.md").is_file(), cons))
-
-        # seal mismatch
-        (root / "3_runs/round_001/artifact/add.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
-        seal2 = cmd_seal(argparse.Namespace(root=str(root), round="round_001", write=False, mode_sensitive=False, agent="work-selftest", role="work"))
-        results.append(("seal mismatch detected", seal2["sealed"] is False, seal2))
-
-        # raw prefix changes when earlier content edited
-        p1 = raw_prefix(root, "001")["sha256"]
-        raw_path = root / "1_input" / "raw.md"
-        write_text(raw_path, read_text(raw_path).replace("加法函数", "减法函数"))
-        p2 = raw_prefix(root, "001")["sha256"]
-        results.append(("raw prefix changes", p1 != p2, {"before": p1, "after": p2}))
-
-        # invalid check is not a formal check
-        (root / "3_runs/round_001/check.md").unlink()
-        try:
-            cmd_review(argparse.Namespace(root=str(root), round="round_001", kind="PASS", operation=None))
-            results.append(("missing check rejected", False, "未拒绝"))
-        except HarnessError as exc:
-            results.append(("missing check rejected", exc.code == 73, exc.message))
-
-    ok = all(r[1] for r in results)
-    return {"ok": ok, "results": [{"name": n, "ok": o, "detail": d} for n, o, d in results]}
-
-
-def cmd_handoff(args) -> dict:
-    root = Path(args.root).resolve()
-    rdir = root / "3_runs" / args.round
-    must(rdir.is_dir(), 40, "Round 不存在", {"round": args.round})
-    import secrets
-    token = secrets.token_hex(3)
-    if args.role == "work":
-        agent = "work-%s-%s" % (args.round, token)
-        prompt = (
-            "你是 Work，只改本轮 artifact，不跑 check。\n"
-            "先读 input.md、assignment.md、材料；完成后写 work.md"
-            "（完成情况/实际修改/自测/未解决事项/追溯说明）。\n"
-            "然后运行：python 2_tools/harness.py --root %s seal --round %s --role work --agent %s --write\n"
-            "返回 artifact_sha 与修改摘要。" % (root, args.round, agent)
-        )
-    else:
-        work_agent = read_agent(rdir, "work_agent.txt")
-        must(work_agent != "NONE", 79, "先由 Work 子代理执行 seal")
-        agent = "check-%s-%s" % (args.round, token)
-        prompt = (
-            "你是 Check，身份与 Work 必须不同（work_agent=%s）。\n"
-            "不要读 work.md 的自述，不要相信实施方结论；只读 input.md、assignment.md、当前候选、2_tools/。\n"
-            "自己定验证项，运行：python 2_tools/harness.py --root %s evidence --round %s --role check --agent %s record ...\n"
-            "自己判 PASS/FAIL/BLOCKED，业务失败与验证器/环境故障分开；不写 REVIEW.md / decision.md。"
-            % (work_agent, root, args.round, agent)
-        )
-    return {"ok": True, "role": args.role, "agent": agent, "prompt": prompt}
-
-
-# ---------------------------------------------------------------------------
-# CLI
+# CLI (4 internal commands)
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="harness.py", description="Harness 2.2.2 deterministic runner")
-    p.add_argument("--root", default=".", help="workspace root")
-    p.add_argument("--agent", help="执行身份（Work/Check 子代理必须提供，或用 ATH_AGENT）")
-    p.add_argument("--role", choices=["main", "work", "check"], help="命令角色；Work/Check 必填，或用 ATH_ROLE")
+    p = argparse.ArgumentParser(prog="harness.py", description="Agent Harness internal deterministic engine")
+    p.add_argument("--root", default=".", help="task workspace root")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status")
-    sp = sub.add_parser("admit"); sp.add_argument("--round", required=True)
-    sp = sub.add_parser("seal"); sp.add_argument("--round", required=True)
-    sp.add_argument("--write", action="store_true"); sp.add_argument("--mode-sensitive", action="store_true")
-    sp = sub.add_parser("evidence")
+    sub.add_parser("status", help="derive current stage and next action")
+
+    sp = sub.add_parser("check", help="admit + seal + tiered verify + evidence check")
     sp.add_argument("--round", required=True)
-    sp.add_argument("action", choices=["record", "verify", "reuse"])
-    sp.add_argument("--id"); sp.add_argument("--requirement"); sp.add_argument("--outcome", default="passed")
-    sp.add_argument("--command", dest="command_text", default="")
-    sp.add_argument("--output"); sp.add_argument("--dep", action="append")
-    sp.add_argument("--tool"); sp.add_argument("--verifier", default="manual")
-    sp.add_argument("--verifier-sha", dest="verifier_sha", default="NONE")
-    sp.add_argument("--env", default=""); sp.add_argument("--seed", default="0")
-    sp.add_argument("--key")
-    sp = sub.add_parser("review"); sp.add_argument("--round", required=True)
-    sp.add_argument("--kind", required=True, choices=sorted(REVIEW_KINDS)); sp.add_argument("--operation", action="append")
-    sp = sub.add_parser("consume"); sp.add_argument("--stale", action="store_true")
-    sub.add_parser("release")
-    sub.add_parser("selftest")
-    sp = sub.add_parser("handoff")
-    sp.add_argument("--role", required=True, choices=["work", "check"])
+    sp.add_argument("--freeze", action="store_true", help="freeze verification.json before work")
+    sp.add_argument("--mode-sensitive", action="store_true")
+    sp.add_argument("--no-fail-fast", dest="no_fail_fast", action="store_true")
+    sp.add_argument("--work-agent", dest="work_agent")
+    sp.add_argument("--check-agent", dest="check_agent")
+    sp.add_argument("--reuse-key", dest="reuse_key")
+
+    sp = sub.add_parser("review", help="generate exception-first 4_review/REVIEW.md")
     sp.add_argument("--round", required=True)
+    sp.add_argument("--kind", required=True, choices=sorted(REVIEW_KINDS))
+
+    sp = sub.add_parser("decide", help="record/consume chat decision and publish release")
+    sp.add_argument("--action", choices=["approve", "reject", "stale"])
+    sp.add_argument("--feedback", default="")
     return p
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
     try:
         if args.command == "status":
             result = cmd_status(args)
-        elif args.command == "admit":
-            result = cmd_admit(args)
-        elif args.command == "seal":
-            result = cmd_seal(args)
-        elif args.command == "evidence":
-            if hasattr(args, "command_text"):
-                args.command = args.command_text
-            result = cmd_evidence(args)
+        elif args.command == "check":
+            result = cmd_check(args)
         elif args.command == "review":
             result = cmd_review(args)
-        elif args.command == "consume":
-            result = cmd_consume(args)
-        elif args.command == "release":
-            result = cmd_release(args)
-        elif args.command == "selftest":
-            result = run_selftest()
-        elif args.command == "handoff":
-            result = cmd_handoff(args)
+        elif args.command == "decide":
+            result = cmd_decide(args)
         else:
             raise HarnessError(2, "未知命令")
     except HarnessError as exc:
