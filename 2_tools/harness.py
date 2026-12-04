@@ -945,10 +945,18 @@ def cmd_status(args) -> dict:
         if stall_reason:
             out.update(stage="BLOCKED_STALL", next_action="review_blocked_stall", stall_reason=stall_reason)
             return out
+        if not (latest / "evidence" / "dispatch_work.json").is_file():
+            out["anomalies"].append("尚未派发 Work 子代理")
+            out.update(stage="WORK", next_action="dispatch_work")
+            return out
         out.update(stage="WORK", next_action="run_work")
         return out
 
     if not check.is_file():
+        if not (latest / "evidence" / "dispatch_check.json").is_file():
+            out["anomalies"].append("尚未派发 Check 子代理")
+            out.update(stage="CHECK", next_action="dispatch_check")
+            return out
         out.update(stage="CHECK", next_action="run_check")
         return out
 
@@ -971,6 +979,62 @@ def cmd_status(args) -> dict:
     return out
 
 
+def read_dispatch(rdir: Path, role: str) -> dict:
+    path = rdir / "evidence" / ("dispatch_%s.json" % role)
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(read_text(path))
+    except json.JSONDecodeError:
+        return {}
+
+
+def cmd_dispatch(args) -> dict:
+    root = Path(args.root).resolve()
+    rdir = root / "3_runs" / args.round
+    must(rdir.is_dir(), 40, "Round 不存在", {"round": args.round})
+    role = args.role
+    token = uuid.uuid4().hex[:6]
+    agent = "%s-%s-%s" % (role, args.round, token)
+    dispatch_id = sha_text("|".join([role, args.round, agent, utc_now()]))[:32]
+    if role == "check":
+        work_dispatch = read_dispatch(rdir, "work")
+        must(bool(work_dispatch), 93, "必须先派发 Work 子代理（dispatch --role work）")
+        must(work_dispatch.get("agent") != agent, 92, "Work 与 Check 不能是同一身份")
+    harness = "python 2_tools/harness.py --root %s" % root
+    if role == "work":
+        prompt = (
+            "你是 Work 子代理（agent=%s，dispatch_id=%s）。\n"
+            "只改 3_runs/%s/artifact/；不要跑 check，不要写 check.md / REVIEW.md。\n"
+            "先读 1_input/input.md、assignment.md、材料；完成后写 3_runs/%s/work.md，"
+            "必须包含一行 `work_agent: %s`，以及完成情况/实际修改/自测/未解决事项/追溯说明。\n"
+            "完成后回报 artifact 路径与修改摘要。"
+            % (agent, dispatch_id, args.round, args.round, agent)
+        )
+    else:
+        work_dispatch = read_dispatch(rdir, "work")
+        prompt = (
+            "你是 Check 子代理（agent=%s，dispatch_id=%s），与 Work 身份不同（work=%s）。\n"
+            "不要读 work.md 的自述当证据；只读 input.md、assignment.md、当前 artifact、2_tools/。\n"
+            "自己定义验证项并运行：%s check --round %s --work-agent %s --check-agent %s "
+            "--work-dispatch %s --check-dispatch %s\n"
+            "根据真实证据独立判 PASS/FAIL/BLOCKED；不改 artifact，不写 REVIEW.md / decision.md。"
+            % (agent, dispatch_id, work_dispatch.get("agent"), harness, args.round,
+               work_dispatch.get("agent"), agent, work_dispatch.get("dispatch_id"), dispatch_id)
+        )
+    record = {
+        "role": role,
+        "round": args.round,
+        "agent": agent,
+        "dispatch_id": dispatch_id,
+        "created_at": utc_now(),
+        "prompt": prompt,
+    }
+    write_atomic(rdir / "evidence" / ("dispatch_%s.json" % role),
+                 json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return {"ok": True, "role": role, "agent": agent, "dispatch_id": dispatch_id, "prompt": prompt}
+
+
 def cmd_check(args) -> dict:
     root = Path(args.root).resolve()
     rdir = root / "3_runs" / args.round
@@ -984,13 +1048,26 @@ def cmd_check(args) -> dict:
     if getattr(args, "reuse_key", None):
         return lookup_ancestor_evidence(root, rdir, args.reuse_key)
 
+    work_dispatch = read_dispatch(rdir, "work")
+    check_dispatch = read_dispatch(rdir, "check")
+    must(bool(work_dispatch), 93, "缺少 Work dispatch：先运行 dispatch --role work 并派发子代理")
+    must(bool(check_dispatch), 93, "缺少 Check dispatch：先运行 dispatch --role check 并派发子代理")
+    must(args.work_agent == work_dispatch.get("agent"), 93,
+         "check 的 --work-agent 与 Work dispatch 不一致")
+    must(args.check_agent == check_dispatch.get("agent"), 93,
+         "check 的 --check-agent 与 Check dispatch 不一致")
+    must(getattr(args, "work_dispatch", None) == work_dispatch.get("dispatch_id"), 93,
+         "check 的 --work-dispatch 与 Work dispatch 不一致")
+    must(getattr(args, "check_dispatch", None) == check_dispatch.get("dispatch_id"), 93,
+         "check 的 --check-dispatch 与 Check dispatch 不一致")
+    must(args.work_agent != args.check_agent, 92, "Work 与 Check 不能是同一身份")
+    must((rdir / "work.md").is_file(), 93, "缺少 work.md：Work 子代理尚未提交")
+    work_fields = parse_fields(read_text(rdir / "work.md"))
+    must(work_fields.get("work_agent") == args.work_agent, 93,
+         "work.md 的 work_agent 与 Work dispatch 不一致")
     if getattr(args, "work_agent", None):
         record_agent(rdir, "work_agent.txt", args.work_agent)
     if getattr(args, "check_agent", None):
-        work_agent = read_agent(rdir, "work_agent.txt")
-        if work_agent != "NONE":
-            must(args.check_agent.strip() != work_agent, 92,
-                 f"Work 与 Check 必须是不同身份（当前都是 {args.check_agent}）")
         record_agent(rdir, "check_agent.txt", args.check_agent)
 
     admit = check_assignment_admit(root, rdir)
@@ -1008,7 +1085,7 @@ def cmd_check(args) -> dict:
     seal = {
         "artifact_sha": sha,
         "work_declared": work_sha,
-        "sealed": work_sha in ("NONE", sha),
+        "sealed": work_sha in (None, "", "NONE", sha),
         "work_agent": read_agent(rdir, "work_agent.txt"),
         "check_agent": read_agent(rdir, "check_agent.txt"),
     }
@@ -1534,7 +1611,13 @@ def build_parser():
     sp.add_argument("--no-fail-fast", dest="no_fail_fast", action="store_true")
     sp.add_argument("--work-agent", dest="work_agent")
     sp.add_argument("--check-agent", dest="check_agent")
+    sp.add_argument("--work-dispatch", dest="work_dispatch")
+    sp.add_argument("--check-dispatch", dest="check_dispatch")
     sp.add_argument("--reuse-key", dest="reuse_key")
+
+    sp = sub.add_parser("dispatch", help="generate Work/Check subagent handoff")
+    sp.add_argument("--round", required=True)
+    sp.add_argument("--role", required=True, choices=["work", "check"])
 
     sp = sub.add_parser("review", help="generate exception-first 4_review/REVIEW.md")
     sp.add_argument("--round", required=True)
@@ -1556,6 +1639,8 @@ def main(argv=None):
             result = cmd_status(args)
         elif args.command == "check":
             result = cmd_check(args)
+        elif args.command == "dispatch":
+            result = cmd_dispatch(args)
         elif args.command == "review":
             result = cmd_review(args)
         elif args.command == "decide":

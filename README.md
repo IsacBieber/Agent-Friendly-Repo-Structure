@@ -44,7 +44,7 @@ commands/
 
 | 目标 | 底层机制 |
 |---|---|
-| **单任务可靠** | `raw.md` 只追加不改写；每轮独立 `artifact/` 封存防篡改；`work_agent != check_agent` 身份隔离；OS 锁内先 `claim` 后 `release` 两阶段原子发布（中断可自动恢复）；`REJECT` 多行反馈加 `> ` 引用防节标题注入 |
+| **单任务可靠** | `raw.md` 只追加不改写；每轮独立 `artifact/` 封存防篡改；`dispatch` 派发 Work/Check 两个子代理，`check` 强制校验 dispatch 记录且 `work_agent != check_agent`；OS 锁内先 `claim` 后 `release` 两阶段原子发布（中断可自动恢复）；`REJECT` 多行反馈加 `> ` 引用防节标题注入 |
 | **执行高效** | `check` 内置 **Smith 规则分层验证漏斗**（`T0_static → T1_unit → T2_integration → T3_semantic`，同层按 `fail_rate / est_cost_ms` 降序），低层业务 `FAIL` 自动短路高层；支持跨合法父轮 `evidence` 复用（Early Cutoff）；`status` 检测 `max_rework` 与 `failure_key` 不动点 / 2-cycle 振荡早停 |
 | **人类好验收** | 引入 `O3_INDEPENDENT > O2_PROPERTY_MUTATION > O1_STRUCTURE > O0_SELF_CLAIM` Oracle 分级，程序硬拦截 `O1/O0` 证明行为需求；`REVIEW.md` 自动聚合待决项、未验证缺口、逐项 R 真实证据与实测文件增删改，消灭空壳占位符；发布物附带 `vsa.json` 便于下游交接 |
 
