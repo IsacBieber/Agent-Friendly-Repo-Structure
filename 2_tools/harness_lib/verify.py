@@ -28,7 +28,6 @@ from .core import (
     read_text,
     sha_file,
     sha_text,
-    strip_html_comments,
     verifier_fingerprint,
     verify_evidence_index,
     write_atomic,
@@ -65,16 +64,19 @@ def _v_load_plan(root: Path, round_dir: Path):
     _v_require(isinstance(plan, dict), "verification.json must be an object")
     _v_require(isinstance(plan.get("requirements"), dict), "requirements must be an object")
     requirements = plan["requirements"]
-    input_text = strip_html_comments(input_bytes.decode("utf-8"))
-    input_ids = re.findall(r"(?m)^-\s*\[(R[1-9][0-9]*)\](?:\[ACTIVE\])?\s+\S", input_text)
+    contract = processed_requirements(input_bytes.decode("utf-8"))
+    input_ids = {rid for rid, info in contract.items() if info["status"] == "ACTIVE"}
     _v_require(
-        input_ids and len(set(input_ids)) == len(input_ids) and set(input_ids) == set(requirements),
+        input_ids and input_ids == set(requirements),
         "Every active R in input.md must appear once in verification.json requirements",
     )
     _v_require(
         all(kind in ("behavior", "structure", "manual") for kind in requirements.values()),
         "Requirement kinds must be behavior, structure or manual",
     )
+    for rid, kind in requirements.items():
+        declared = re.match(r"^\[(behavior|structure|manual)\]", contract[rid]["text"], re.I)
+        _v_require(not declared or declared[1].lower() == kind, f"{rid} kind conflicts with input.md")
 
     candidate = _v_strings(plan.get("candidate_files"), "candidate_files")
     checks = plan.get("checks")
@@ -554,7 +556,7 @@ def _watch_is_covered(name: str, unchanged: set[Path]) -> bool:
             and path in unchanged)
 
 
-def _indexed_attempt(rdir: Path) -> Path | None:
+def _indexed_attempt(rdir: Path, *, allow_legacy: bool = True) -> Path | None:
     """Use the receipt selected by the atomic index write, not directory timestamps."""
     evidence = rdir / "evidence"
     index = evidence / "index.md"
@@ -569,6 +571,8 @@ def _indexed_attempt(rdir: Path) -> Path | None:
                        "Machine receipt has changed since verification")
             return attempt
     # Older rounds predate the machine_run header.
+    if not allow_legacy:
+        return None
     return max((p for p in evidence.glob("run-*") if (p / "receipt.json").is_file()),
                key=lambda p: (p / "receipt.json").stat().st_mtime_ns, default=None)
 
@@ -815,7 +819,8 @@ def _sync_machine_evidence_index(
     write_atomic(index_path, body)
 
 
-def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None = None, fail_fast: bool = True) -> dict:
+def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None = None, fail_fast: bool = True,
+                      *, check_key: str | None = None) -> dict:
     try:
         root = root.resolve()
         round_dir = rdir.resolve()
@@ -883,6 +888,7 @@ def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None =
                 _v_require(not reusable, "Workspace inputs changed during evidence reuse")
                 scope = None
             receipt = {
+                "check_key": check_key,
                 "reuse_scope": scope,
                 "frozen": state,
                 "candidate": candidate,
@@ -898,6 +904,8 @@ def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None =
             _v_require(isinstance(attempt, str) and re.fullmatch(r"run-[a-z0-9_]+", attempt), "Invalid attempt name")
             attempt_dir = _v_below(round_dir, f"evidence/{attempt}")
             receipt = read_json(attempt_dir / "receipt.json")
+            if check_key is not None:
+                _v_require(receipt.get("check_key") == check_key, "验证记录不属于本次派工与锁定判据")
             if receipt.get("reuse_scope") is not None:
                 _v_require(receipt["reuse_scope"] == _reuse_scope(root, round_dir, plan),
                            "Workspace inputs changed since verification")
@@ -911,13 +919,13 @@ def run_verify_action(root: Path, rdir: Path, action: str, attempt: str | None =
         return {"verdict": "INVALID", "error": str(exc)}
 
 
-def latest_verify_summary(root: Path, rdir: Path) -> dict | None:
+def latest_verify_summary(root: Path, rdir: Path, *, check_key: str | None = None) -> dict | None:
     if not (rdir / "verification.lock.json").is_file():
         return None
     try:
-        attempt = _indexed_attempt(rdir)
+        attempt = _indexed_attempt(rdir, allow_legacy=check_key is None)
     except (OSError, ValueError) as exc:
         return {"verdict": "INVALID", "error": str(exc)}
     if attempt is None:
         return {"verdict": "UNVERIFIED", "error": "verification.lock.json exists but no verify run receipt found"}
-    return run_verify_action(root, rdir, "inspect", attempt=attempt.name)
+    return run_verify_action(root, rdir, "inspect", attempt=attempt.name, check_key=check_key)

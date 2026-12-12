@@ -46,7 +46,7 @@ class RoundTests(unittest.TestCase):
             "from pathlib import Path; "
             "p=Path('3_runs/count'); p.write_text((p.read_text() if p.exists() else '')+'x'); "
             "folder=sorted(Path('3_runs').glob('round_*'))[-1]; "
-            "print((folder/'artifact/answer.txt').read_text())"
+            "import sys; sys.stdout.buffer.write((folder/'artifact/answer.txt').read_bytes())"
         )
         plan = {
             "requirements": {"R1": "behavior"},
@@ -60,7 +60,7 @@ class RoundTests(unittest.TestCase):
                 "argv": ["{python}", "-c", command],
                 "watch_paths": ["./answer.txt"] if reusable else [],
                 "fresh": fresh,
-                **({"expect_stdout_equals": "42\n\n"} if expected is None else {"expect_stdout_contains": expected}),
+                **({"expect_stdout_equals": "42\n"} if expected is None else {"expect_stdout_contains": expected}),
             }],
         }
         if overrides:
@@ -365,9 +365,9 @@ class RoundTests(unittest.TestCase):
         self.fastpass(reusable=True)
         self.fastpass(reusable=True, overrides={"basis": "New acceptance rule"})
         self.assertEqual(h.read_text(self.root / "3_runs/count"), "xx")
-        self.fastpass(reusable=True, expected="", overrides={"expect_stdout_equals": "42\n\n"})
+        self.fastpass(reusable=True, expected="", overrides={"expect_stdout_equals": "42\n"})
         self.begin()
-        self.plan(reusable=True, expected="", overrides={"expect_stdout_equals": "42\n"})
+        self.plan(reusable=True, expected="", overrides={"expect_stdout_equals": "42"})
         self.work()
         result = self.cli("check", "--round", self.name, "--auto-low", success=False)
         self.assertEqual(result["machine_verify"]["verdict"], "FAIL")
@@ -395,7 +395,8 @@ class RoundTests(unittest.TestCase):
                                                        "expect_stdout_equals": "42\n"})
                     h.write_text((self.root if external else self.rdir / "artifact") / "bonus.txt", value)
                     self.work()
-                    result = self.cli("check", "--round", self.name, "--auto-low", success=value == "0")
+                    # Extra artifacts require independent review even when the command passes.
+                    result = self.check_as_reviewer(success=value == "0")
                     check = result["machine_verify"]["checks"]["answer"]
                     self.assertNotIn("reused_from", check)
                     self.assertEqual(check["status"], "PASS" if value == "0" else "FAIL")
@@ -456,6 +457,58 @@ class RoundTests(unittest.TestCase):
             self.assertFalse(result["fastpass"])
             self.assertTrue(result["needs_llm_check"])
             self.assertFalse((self.root / "3_runs/count").exists())
+
+    def test_fastpass_must_verify_the_delivered_text_not_just_transformed_stdout(self):
+        for value in ("142\n", " 42\n", "42\n\n"):
+            with self.subTest(value=value):
+                self.begin()
+                self.plan(overrides={"argv": ["{python}", "-c",
+                    "from pathlib import Path; import sys; print(Path(sys.argv[1]).read_text().strip()[-2:])",
+                    f"3_runs/{self.name}/artifact/answer.txt"]})
+                self.work(value)
+                result = self.cli("check", "--round", self.name, "--auto-low", success=False)
+                self.assertEqual(result["machine_verify"]["verdict"], "PASS")
+                self.assertEqual(result["probes"]["direct"]["R1"], "TEXT_MISMATCH")
+                self.assertTrue(result["needs_llm_check"])
+                self.assertFalse((self.rdir / "check.md").exists())
+
+    def test_fastpass_cannot_use_a_superseded_quote_or_a_substring(self):
+        for original, current, cite in [
+            ("Return 42.", "Return 43.", "Return 42."),
+            ("Return 42.", "Return 42.5.", "42"),
+            ("Return 42.", "Return -42.", "42"),
+            ("Return 42.", "Return 142.", "42"),
+        ]:
+            with self.subTest(current=current):
+                h.write_text(self.raw, f"## Input 001\n{original}\n## Input 002\n{current}\n")
+                h.write_text(self.proc, f"已处理至：Input 002\n- [R1][ACTIVE] {current} 来源：Input 002\n")
+                self.begin()
+                self.plan(controls={"R1": {"source": cite, "target": "artifact/answer.txt",
+                                          "bad": "41\n", "check": "answer"}})
+                self.work()
+                result = self.cli("check", "--round", self.name, "--auto-low", success=False)
+                self.assertFalse(result["fastpass"])
+                self.assertFalse((self.root / "3_runs/count").exists())
+
+    def test_unchecked_extra_artifact_escalates_even_below_file_limit(self):
+        self.begin()
+        self.plan()
+        h.write_text(self.rdir / "artifact/other.txt", "unverified")
+        self.work()
+        result = self.cli("check", "--round", self.name, "--auto-low", success=False)
+        self.assertTrue(result["needs_llm_check"])
+        self.assertFalse((self.root / "3_runs/count").exists())
+        self.assertFalse((self.rdir / "check.md").exists())
+
+    def test_duplicate_and_malformed_requirement_ids_cannot_silently_disappear(self):
+        original = h.read_text(self.proc)
+        for line in ("- [R1][ACTIVE] Another", "- [R1][SUPERSEDED by R2] Changed",
+                     "- [R2][ACTVE] Missing", "- [R2][ACTIVE] ", "- [R02][ACTIVE] Ambiguous"):
+            with self.subTest(line=line):
+                h.write_text(self.proc, original + line + "\n")
+                self.cli("decide", "--action", "confirm", success=False)
+                self.assertFalse((self.root / "1_input/intent_ack.json").exists())
+                self.assertFalse(h.round_dirs(self.root))
 
     def test_independent_counterexample_overrules_green_machine_and_handwritten_pass(self):
         self.begin()

@@ -137,6 +137,7 @@ def build_parser():
 
     sp = sub.add_parser("decide", help="confirm intent, record chat decision, or publish release")
     sp.add_argument("--action", choices=["confirm", "approve", "reject", "stale"])
+    sp.add_argument("--intent-id", help="confirm the exact task and filename presented by status")
     sp.add_argument("--review-id", help="only act on the review shown in this conversation")
     sp.add_argument("--feedback", default="")
     return p

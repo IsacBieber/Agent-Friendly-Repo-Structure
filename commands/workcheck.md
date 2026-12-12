@@ -4,9 +4,12 @@
 
 有 workcheck_status 时走以下 MCP 流程。仅有命令行时按 <REPO_PATH>/Agent.md 第 3 节执行，不重复走两套流程。已有任务或任务目录不明确时，先查状态核对 root，按 next_action 续接，禁止重复开轮或重跑已完成的工作。
 
-1. 新任务缺少名字时只问“这个任务叫什么名称？”。按原话追加 1_input/raw.md，更新 processed.md 的游标、ACTIVE 需求、边界、反例、未决项和验收方式。调用 workcheck_status 核对 root，保存 intent_id。用四行说明目标、边界与假设、验收和风险，问“理解对吗？回『开工』即开始，有偏差请直接改。”
-2. 用户确认后调用 workcheck_dispatch(role=work,init=true,confirm_intent=该意图ID)。返工同需求省略 confirm_intent。GATE 时先对照原话审查，在 gate.md 写 input_sha、结论 ADMIT 或 PROTOCOL_BLOCKED 和依据。通过后用 role=work,round=本轮 派工。需要自动验证时，按 <REPO_PATH>/2_tools/README.md 的反例格式调用 workcheck_check(round=本轮,mode=freeze,plan=计划)。冻结成功再把 prompt 原样交给 Work。
-3. 只有低风险、每条需求的精确输出可从原话核对且已冻结反例时，调用 workcheck_check(round=本轮,mode=auto_low,review_on_pass=true)。返回验收单直接汇报。其余任务用 workcheck_dispatch(role=check,round=本轮)，将返回的 prompt 原样交给独立 Check。不要转发 Work 推理和原测试。真实 FAIL 建新轮返工，BLOCKED 说明验证缺口。已有派工恢复用 resume=true。
-4. 尚无验收单时调用 workcheck_review(round=本轮,kind=PASS 或对应阻塞类型)。只发 chat_summary，保存这份 review_id。仅 PASS 可批准。用户明确通过或打回后调用 workcheck_decide(action=approve 或 reject,review_id=该单ID,feedback=打回原话)。ID 不符或对话已失去对应关系时重新展示当前单并等待新决定。DECISION 用 resume 恢复原决定，STALE_REVIEW 用 stale 作废旧单，RELEASED 直接返回发布路径。
+1. 先读用户本次要求、指定文件和相关附件。只说 /workcheck 时先查有没有任务可继续。新任务连目标都不清楚才问想拿到什么。内部任务名自行简取。文件名按用户要求，未指定时拟一个合适的名字，跟任务内容一次确认，不单独问起名。
+2. 追加 1_input/raw.md，更新 processed.md 游标、ACTIVE、来源和边界。写“交付目标：一句话说明做什么”。有主文件就写“主文件：文件名”，相对 artifact/。按需写交付边界和验收方式，重要风险要讲清楚。用 workcheck_status 核对 root，保存 intent_id，展示 chat_summary 等用户回复“开工”。有修正先更新再确认，同需求返工不重复问。
+3. 调用 workcheck_dispatch(role=work,init=true,confirm_intent=该意图ID)，同需求返工省略 confirm_intent。遇 GATE 先对照原话，在 gate.md 记录 input_sha、ADMIT 或 PROTOCOL_BLOCKED 及依据。通过后按轮派工。测运行行为时先按 <REPO_PATH>/2_tools/README.md 冻结计划，用 workcheck_check(round=本轮,mode=freeze,plan=计划)。原话明确文件全文时可由独立 Check 直接核对。把 prompt 原样交给 Work。
+4. 根据交接的 next_action 继续。仅当 run_low_fastpass 且最新原话明确全部交付文件全文时，用 workcheck_check(round=本轮,mode=auto_low,review_on_pass=true)。返回验收单直接汇报。其余用 workcheck_dispatch(role=check,round=本轮)，只转发其 prompt。按 guidance 区分真实缺陷和验证缺口。FAIL 带复现依据返工，BLOCKED 说明哪条需求缺什么，禁止照原样重试。恢复派工用 resume=true。
+5. 尚无验收单时调用 workcheck_review(round=本轮,kind=PASS 或对应阻塞类型)。展示 chat_summary，保存 review_id。用户明确通过或打回后调用 workcheck_decide(action=approve 或 reject,review_id=该单ID,feedback=打回原话)。仅 PASS 可批准。ID 不符或对话已失去对应关系时重新展示当前单并等待新决定。DECISION 用 resume 恢复原决定，STALE_REVIEW 用 stale 作废旧单。
 
-不在聊天里展示哈希。短任务直接用派工中的完整输入，缺失的文件按需读取。正常步骤根据工具返回推进，阶段不明、出错或跨窗口时再查状态。
+交付回复第一行给用户要的文件链接。用户也问了具体问题时，附上一句有证据支持的答案。其次用一句话说明核验结果，细节留在报告。预览后等用户决定。批准后和 RELEASED 状态用最新 chat_summary，链接必须指向正式版本。客户端不支持 file 链接时用 deliverables 中的绝对路径生成宿主原生文件链接，无法渲染时给出可复制的完整路径。不要把草稿说成已发布。
+
+换窗口先查状态。record_check 用原 Check 的会话和 resume=true 取回派工，独立补写结论，不重跑命令。WAIT_HUMAN 重显返回的 chat_summary，缺少摘要时看 review_path。correct_plan 或 correct_challenge 只改被拒绝的草稿。正常推进按返回值继续，只补读缺失材料，不向用户展示哈希。

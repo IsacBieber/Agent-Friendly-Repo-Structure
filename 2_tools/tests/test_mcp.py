@@ -124,7 +124,7 @@ class RpcTests(unittest.TestCase):
 
     def test_shortcut_never_approves_or_rewrites_handoff(self):
         work = self.start()
-        self.assertIn("Return 42.", work["prompt"])
+        self.assertEqual(work["prompt"].count("Return 42."), 1)
         self.call("dispatch", ok=False, role="work", init=True)
         self.call("dispatch", ok=False, role="work", round=self.rd, resume=True, session_id="B")
         saved = self.call("dispatch", role="work", round=self.rd, resume=True, session_id="A")
@@ -141,6 +141,51 @@ class RpcTests(unittest.TestCase):
         self.call("decide", action="approve", review_id=review["review_id"])
         self.assertEqual(self.call("status")["stage"], "RELEASED")
 
+    def test_direct_text_review_keeps_independent_verdict_and_user_approval(self):
+        name = "结果/答案 (12月) #1 [预览].txt"
+        core.write_text(self.processed, core.read_text(self.processed) +
+                        f"交付目标：把结果写入文本文件。\n主文件：{name}\n")
+        intent = self.call("status")
+        self.assertIn("把结果写入文本文件", intent["chat_summary"])
+        self.assertIn("答案 (12月)", intent["chat_summary"])
+        work = self.call("dispatch", role="work", init=True, session_id="A",
+                         confirm_intent=intent["intent_id"], goal="交付文本")
+        self.assertIn("交付文本", work["prompt"])
+        self.rd = work["round"]
+        folder = self.root / "3_runs" / self.rd
+        self.call("check", ok=False, mode="precheck", round=self.rd, ticket=work["ticket"], work_note="尚未生成")
+        self.assertFalse((folder / "work.md").exists())
+        target = folder / "artifact" / name
+        core.write_text(target, "42\n")
+        self.submit(work)
+        self.assertEqual(self.call("status")["next_action"], "dispatch_check")
+        checker = self.call("dispatch", role="check", round=self.rd, session_id="B")
+        challenge = {"R1": {"source": "Return 42.", "risk": "prefix",
+                            "target": "artifact/" + name, "equals": "42\n"}}
+        with patch("subprocess.run", side_effect=AssertionError("unexpected child process")):
+            result = self.call("check", mode="verify", round=self.rd, ticket=checker["ticket"], challenge=challenge)
+        self.assertEqual(result["probes"]["direct"], {"R1": "PASS"})
+        self.assertFalse((folder / "check.md").exists())
+        core.write_text(folder / "check.md", f"结论：PASS\nartifact_sha：{result['artifact_sha']}\n"
+                        f"check_agent：{result['check_agent']}\n")
+        review = self.call("review", round=self.rd, kind="PASS")
+        self.assertIn(target.as_uri(), review["chat_summary"].splitlines()[0])
+        self.assertEqual(review["deliverables"], [str(target)])
+        self.assertNotIn("round_001", review["chat_summary"].splitlines()[1])
+        self.assertEqual(self.call("status")["chat_summary"], review["chat_summary"])
+        self.assertIn("已核验 1 项需求", review["chat_summary"])
+        self.assertIn("独立全文核对", core.read_text(self.root / review["review_path"]))
+        self.assertFalse((self.root / "5_release/release_001").exists())
+        released = self.call("decide", action="approve", review_id=review["review_id"])
+        published = self.root / released["release"] / "artifact" / name
+        self.assertIn(published.as_uri(), released["chat_summary"].splitlines()[0])
+        self.assertEqual(released["deliverables"], [str(published)])
+        self.assertEqual(self.call("status")["chat_summary"], released["chat_summary"])
+        proof = core.read_json(self.root / released["vsa"])
+        self.assertEqual(proof["requirements_covered"], ["R1"])
+        self.assertEqual(proof["counterexamples"], {})
+        self.assertEqual(proof["direct_text"], {"R1": "PASS"})
+
     def test_full_check_requires_its_own_ticket_and_preserves_independent_verdict(self):
         work = self.start()
         self.submit(work)
@@ -150,17 +195,32 @@ class RpcTests(unittest.TestCase):
         challenge = {"R1": {"risk": "prefix", "target": "artifact/answer.txt", "source": "Return 42.",
                             "bad": "142\n", "equals": "42\n"}}
         self.call("check", ok=False, mode="verify", round=self.rd, challenge=challenge, ticket=work["ticket"])
+        invalid = self.call("check", ok=False, mode="verify", round=self.rd, challenge={}, ticket=checker["ticket"])
+        self.assertEqual(invalid["next_action"], "correct_challenge")
         self.assertFalse(list(self.rdir.glob("evidence/challenge-*.json")))
         result = self.call("check", mode="verify", round=self.rd, ticket=checker["ticket"], challenge=challenge)
         self.assertEqual(result["probes"]["results"], {"control-R1": "PASS", "review-R1": "PASS"})
+        self.server = Server(self.root)
+        with patch("subprocess.run", side_effect=AssertionError("repeated check on recovery")):
+            self.assertEqual(self.call("status")["next_action"], "record_check")
+            self.call("dispatch", ok=False, role="check", round=self.rd, session_id="C", resume=True)
+            resumed = self.call("dispatch", role="check", round=self.rd, session_id="B", resume=True)
+            self.assertEqual(resumed["ticket"], checker["ticket"])
+            self.assertIn(result["artifact_sha"], resumed["prompt"])
+            self.call("check", ok=False, mode="verify", round=self.rd, challenge={}, ticket=checker["ticket"])
         self.assertFalse((self.rdir / "check.md").exists())
         self.call("review", ok=False, round=self.rd, kind="PASS")
         core.write_text(self.rdir / "check.md", f"结论：PASS\nartifact_sha：{result['artifact_sha']}\n"
                         f"check_agent：{result['check_agent']}\n")
         review = self.call("review", round=self.rd, kind="PASS")
+        self.server = Server(self.root)
+        self.assertEqual(self.call("status")["chat_summary"], review["chat_summary"])
         st = self.target.stat()
         self.target.write_bytes(b"43\n")
         os.utime(self.target, ns=(st.st_atime_ns, st.st_mtime_ns))
+        stale = self.call("status")
+        self.assertEqual(stale["stage"], "STALE_REVIEW")
+        self.assertNotIn("chat_summary", stale)
         self.call("decide", ok=False, action="approve", review_id=review["review_id"])
 
     def test_failure_does_not_generate_review(self):
@@ -171,6 +231,15 @@ class RpcTests(unittest.TestCase):
         self.assertTrue(result["needs_llm_check"])
         self.assertIn("answer", result["failures"])
         self.assertFalse((self.root / "4_review/decision.md").exists())
+        checker = self.call("dispatch", role="check", round=self.rd, session_id="B")
+        challenge = {"R1": {"source": "Return 42.", "risk": "wrong number",
+                            "target": "artifact/answer.txt", "equals": "42\n"}}
+        self.call("check", ok=False, mode="verify", round=self.rd, ticket=checker["ticket"], challenge=challenge)
+        resumed = self.call("dispatch", role="check", round=self.rd, session_id="B", resume=True)
+        self.assertIn("禁止 PASS", resumed["prompt"])
+        self.assertIn("R1 FAIL", resumed["prompt"])
+        (self.rdir / "evidence/index.md").write_bytes(b"")
+        self.assertNotEqual(self.call("status")["next_action"], "record_check")
 
     def test_server_refuses_mixed_verifier_versions(self):
         with patch("workcheck_mcp.verifier_fingerprint", return_value="changed"):

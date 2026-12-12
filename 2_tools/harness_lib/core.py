@@ -193,16 +193,25 @@ def strip_html_comments(text: str) -> str:
 
 
 def processed_requirements(text: str) -> dict:
+    """Use one contract parser for dispatch, plan freezing, checks and release."""
     clean = strip_html_comments(text)
+    prefix = r"^\s*(?:(?:[-*+]|\d+[.)])\s*)?"
     req = {}
-    for line in clean.splitlines():
-        m = re.search(r"\[(R\d+)\]\[(ACTIVE|SUPERSEDED[^\]]*)\]\s*(.*)", line)
-        if m:
-            req[m.group(1)] = {
-                "status": "ACTIVE" if m.group(2) == "ACTIVE" else "SUPERSEDED",
-                "text": m.group(3).strip(),
-                "line": line.strip(),
-            }
+    for number, line in enumerate(clean.splitlines(), 1):
+        if not re.search(r"\[R\d+", line, re.I):
+            continue
+        if not re.match(prefix + r"\[R\d+", line, re.I) and not re.search(r"\[R\d+\]\[", line, re.I):
+            continue
+        m = re.fullmatch(prefix + r"\[(R[1-9][0-9]*)\]\[(ACTIVE|SUPERSEDED(?:\s+[^\]]+)?)\]\s*(\S.*)", line)
+        must(m, 26, f"第 {number} 行需求格式无效，需使用 - [R1][ACTIVE] 正文 或 SUPERSEDED 标记")
+        rid, status, body = m.groups()
+        must(not re.search(r"\[R\d+\]\[", body, re.I), 26, f"第 {number} 行包含多条需求，请逐行声明")
+        must(rid not in req, 26, f"第 {number} 行需求编号 {rid} 重复，每个编号只能声明一次")
+        req[rid] = {
+            "status": "ACTIVE" if status == "ACTIVE" else "SUPERSEDED",
+            "text": body.strip(),
+            "line": line.strip(),
+        }
     return req
 
 
@@ -354,8 +363,11 @@ def raw_inputs(raw_path: Path):
 
 
 def raw_prefix(root: Path, cursor: str) -> dict:
-    raw_path = root / "1_input" / "raw.md"
-    data, sections = raw_inputs(raw_path)
+    return input_prefix(*raw_inputs(root / "1_input/raw.md"), cursor)
+
+
+def input_prefix(data: bytes, sections: list, cursor: str) -> dict:
+    """Derive the cursor and digest from the same read of the original input."""
     nums = [s[0] for s in sections]
     cur = "000" if cursor in ("000", "Input 000") else cursor.replace("Input ", "")
     must(cur == "000" or cur in nums, 23, "游标 Input 不存在于 raw.md", {"cursor": cursor, "inputs": nums})

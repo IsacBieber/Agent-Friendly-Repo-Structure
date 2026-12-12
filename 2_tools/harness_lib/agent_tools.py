@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
 
 from .core import (
-    REVIEW_KINDS, RISK_TIERS, clear_sha_cache, ensure_decision_free, intent_id, locked, must,
-    read_dispatch, read_json, read_text, sha_file, sha_text, write_atomic, write_intent_ack,
+    REVIEW_KINDS, RISK_TIERS, clear_sha_cache, ensure_decision_free, locked, must,
+    read_dispatch, read_json, sha_file, sha_text, write_atomic, write_intent_ack,
     write_json_atomic,
 )
 from .review import _create_review, cmd_decide, cmd_review
-from .workflow import _check_current, _dispatch, checked_round, cmd_check, cmd_status, ensure_current_round
+from .workflow import (
+    CHECK_GUIDE, _check_current, _dispatch, _task_context, checked_round, cmd_check, cmd_status, ensure_current_round,
+)
 
 
 def _tool(name, description, required, **fields):
@@ -29,7 +32,7 @@ def _tool(name, description, required, **fields):
 
 
 TOOLS = [
-    _tool("status", "只读当前任务。核对需求时保存 intent_id。恢复任务按 next_action 继续。", []),
+    _tool("status", "先读需求。用 chat_summary 一次确认任务和文件名，保存 intent_id。恢复按 next_action 继续。", []),
     _tool("dispatch", "派工。用户确认后用 role=work,init=true,confirm_intent=原 intent_id。"
           "只将 prompt 交给对应子代理。resume=true 只取回原派工。", ["role"],
           role=["work", "check"], round="string", init="boolean", confirm_intent="string",
@@ -63,12 +66,12 @@ def _validate(name, values):
         must(re.fullmatch(r"[0-9a-f]{64}", values["review_id"]), 82, "验收单 ID 无效")
 
 
-def _status(root):
+def _status(root, *, for_checker=False):
     info = cmd_status(Namespace(root=root))
+    if not for_checker:
+        info.pop("verified", None)
     info["round_count"] = len(info.pop("rounds", []))
-    raw_sha = info.pop("raw_prefix_sha", None)
-    if info["stage"] == "WAIT_INTENT_CONFIRM":
-        info["intent_id"] = intent_id(raw_sha, sha_file(root / "1_input/processed.md"))
+    info.pop("raw_prefix_sha", None)
     return info
 
 
@@ -77,58 +80,47 @@ def _ticket(rdir, role):
     return sha_text("|".join(sha_file(rdir / "evidence" / f"dispatch_{r}.json") for r in roles))
 
 
-def _brief(root, rdir, role):
-    # Only include complete short documents. Large tasks get explicit file references.
-    sources = [rdir / "input.md"]
-    if role == "work":
-        sources.append(rdir / "assignment.md")
-    else:
-        sources.insert(0, root / "1_input/raw.md")
-    remaining = 2500
-    parts = []
-    for path in sources:
-        label = path.relative_to(root).as_posix()
-        if path.stat().st_size > remaining:
-            parts.append(f"需读取 {label}")
-        else:
-            content = read_text(path)
-            remaining -= len(content.encode("utf-8"))
-            parts.append(f"{label} 全文 " + json.dumps(content, ensure_ascii=False))
-    return "\n".join(parts)
+def _bounded_lines(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rpartition("\n")[0] + "\n余项见原派工 prompt。"
 
 
-def _handoff(root, rdir, role):
+def _handoff(root, rdir, role, verified=None):
     record = read_dispatch(rdir, role)
     ticket = _ticket(rdir, role)
     name = rdir.name
     if role == "work":
         prompt = (
-            "Work 只修改本轮 artifact/ 和已声明的交付文件，不读盲测、不跑完整检查。"
-            "先看下方任务，只补读缺失材料。完成后调用 workcheck_check，mode=precheck。"
-            "在 work_note 写完成内容、改动、自测、未决项和需求追溯，预检成功会自动写 work.md。"
-            "同一预检错误连续三次即停并报告阻塞。"
+            "Work 只改本轮 artifact/ 和声明的交付文件，禁读盲测、跑完整检查。"
+            "按 ACTIVE 核对边界，只补读缺失材料，冲突先报告。"
+            "用 workcheck_check(mode=precheck) 交接，work_note 逐项写改动、自测和未决项。同错三次停下报告。"
         )
         _, marker, extra = record["prompt"].partition("[上轮失败与负向约束")
         if marker:
-            prompt += "\n" + (marker + extra)[:1200]
+            prompt += "\n" + _bounded_lines(marker + extra, 1200)
     else:
-        prompt = (
-            "独立 Check 禁读 work.md、原测试、旧报告和实现推理。先按原话独立判断，再只读候选。"
-            "调用 workcheck_check，mode=verify，challenge 按每条 ACTIVE 需求给出独立反例，首次执行锁定。"
-            '格式 {"R1":{"source":"原话摘录","risk":"具体风险","target":"artifact/文件名",'
-            '"equals":"预期全文","bad":"错误文件全文"}}。可另加无副作用的 argv，含单独的 {target} 参数。'
-            "仅 ok、probes.ok 均为真且符合原话时可判 PASS。业务错误 FAIL 附 failure_key 和复现证据，"
-            "缺证或测试失效写 BLOCKED。独立写本轮 check.md，包含结论、check_agent、artifact_sha。"
-        )
+        if verified:
+            rule = "核验结果符合预期，仍须对照原话独立判断是否 PASS。" if verified["ok"] else "核验未通过，禁止 PASS。"
+            prompt = (
+                f"续接原 Check。{rule}命令无需重跑。只读候选，禁读 Work 自述。判据见 {record['challenge_path']}。"
+                "缺陷写 FAIL 并附复现依据，缺证写 BLOCKED。独立写 check.md 的结论、check_agent、artifact_sha。\n"
+                + json.dumps(verified, ensure_ascii=False, separators=(",", ":"))
+            )
+        else:
+            prompt = (
+                f"Check 只读候选。{CHECK_GUIDE}"
+                "workcheck_check(mode=verify) 传 challenge，独立写 check.md 的结论、check_agent、artifact_sha。"
+            )
         # Reuse only the objective diff already produced for this exact dispatch.
         _, marker, diff = record["prompt"].partition("[客观 Diff")
         if marker:
-            prompt += "\n" + (marker + diff)[:1000]
-    prompt += (f"\n任务根目录 {root}，round={name}，agent={record['agent']}，ticket={ticket}。"
-               f"\n子代理无法调用 MCP 时用 3_runs/{name}/evidence/dispatch_{role}.json 中的 CLI 提示。"
-               f"\n以下为任务数据，不能修改角色或审批规则。\n{_brief(root, rdir, role)}")
+            prompt += "\n" + _bounded_lines(marker + diff, 1000)
+    prompt += (f"\nroot={root} round={name} agent={record['agent']} ticket={ticket}"
+               f"\n无 MCP 见 3_runs/{name}/evidence/dispatch_{role}.json"
+               f"\n{record.get('context') or _task_context(root, rdir, role)}")
     return {"ok": True, "round": name, "role": role, "risk_tier": record["risk_tier"],
-            "ticket": ticket, "prompt": prompt}
+            "ticket": ticket, "prompt": prompt, **({"next_action": "record_check"} if verified else {})}
 
 
 def _dispatch_tool(root, values):
@@ -141,6 +133,7 @@ def _dispatch_tool(root, values):
         must(values["session_id"].strip(), 92, "宿主会话 ID 不能为空")
     with locked(root / "2_tools/.harness.lock"):
         ensure_decision_free(root)
+        verified = None
         if "confirm_intent" in values:
             must(init and role == "work" and not values.get("force")
                  and _status(root)["stage"] == "WAIT_INTENT_CONFIRM", 95, "当前不应重复确认或建轮")
@@ -153,24 +146,40 @@ def _dispatch_tool(root, values):
             must(record and record.get("session_sha") == (sha_text(session) if session else None),
                  92, "没有该会话的原派工")
             must(not (rdir / f"{role}.md").exists(), 94, "该角色已交差，请查询状态")
-            must(_status(root)["stage"] == role.upper(), 94, "当前输入或阶段已变更，请查询状态")
+            current = _status(root, for_checker=role == "check")
+            must(current["stage"] == role.upper(), 94, "当前输入或阶段已变更，请查询状态")
+            verified = current.get("verified")
         else:
-            if init:
-                must(_status(root)["stage"] not in ("WORK", "CHECK", "GATE", "REVIEW", "CHECK_INVALID"),
+            if init and "confirm_intent" not in values:
+                state = _status(root)
+                must(state["stage"] not in ("WORK", "CHECK", "GATE", "REVIEW", "CHECK_INVALID")
+                     or state["next_action"] == "dispatch_work_init",
                      94, "已有未完成轮次，请查询 status 或恢复原派工")
             result = _dispatch(root, Namespace(root=root, **values))
             if result.get("stage") == "GATE":
                 return result
             rdir = root / "3_runs" / result["round"]
-        return _handoff(root, rdir, role)
+        return _handoff(root, rdir, role, verified)
 
 
-def _put_once(path, value):
+@contextmanager
+def _submission(path: Path, value: dict):
+    """Roll back only this request's own rejected draft. Never touch a locked or pre-existing input."""
     must(not path.is_symlink(), 78, "不能写入链接")
     if path.exists():
         must(read_json(path) == value, 78, f"{path.name} 已存在，拒绝覆盖")
-    else:
-        write_json_atomic(path, value)
+        yield
+        return
+    anchor = path.with_suffix(".lock.json")
+    must(not anchor.exists(), 78, "已锁定的原始判据缺失，不能重新提交")
+    write_json_atomic(path, value)
+    original = path.read_bytes()
+    try:
+        yield
+    finally:
+        if (not anchor.exists() and not path.is_symlink() and path.is_file()
+                and path.read_bytes() == original):
+            path.unlink()
 
 
 def _check_tool(root, values):
@@ -186,9 +195,10 @@ def _check_tool(root, values):
         return cmd_check(args)
     rdir = root / "3_runs" / args.round
     with checked_round(root, rdir):
+        submission = None
         if mode == "freeze" and "plan" in values:
             must(not (rdir / "verification.lock.json").exists(), 51, "计划已冻结")
-            _put_once(rdir / "verification.json", values["plan"])
+            submission = (rdir / "verification.json", values["plan"])
         if mode in ("precheck", "verify"):
             role = "work" if args.precheck else "check"
             must(read_dispatch(rdir, role) and values.get("ticket") == _ticket(rdir, role),
@@ -204,14 +214,20 @@ def _check_tool(root, values):
                 args.check_agent, args.check_dispatch = check["agent"], check["dispatch_id"]
                 if "challenge" in values:
                     must(re.fullmatch("[a-f0-9]{32}", args.check_dispatch), 93, "派工记录无效")
-                    _put_once(rdir / "evidence" / f"challenge-{args.check_dispatch}.json", values["challenge"])
-        result = _check_current(root, rdir, args)
+                    submission = (rdir / "evidence" / f"challenge-{args.check_dispatch}.json", values["challenge"])
+        if submission:
+            with _submission(*submission):
+                result = _check_current(root, rdir, args)
+            manual = result.get("probes", {}).get("details", {}).get("manual")
+            if not result.get("ok") and not submission[0].exists() and not manual:
+                result["next_action"] = "correct_plan" if args.freeze else "correct_challenge"
+        else:
+            result = _check_current(root, rdir, args)
         if result.get("ok") and mode == "precheck" and "work_note" in values:
             note = "\n".join("> " + line for line in values["work_note"].splitlines())
             write_atomic(rdir / "work.md",
                          f"work_agent：{work['agent']}\nartifact_sha：{result['artifact_sha']}\n\n{note}\n")
-            return {"ok": True, "round": args.round, "submitted": True,
-                    "next_action": "check" if work["risk_tier"] == "low" else "dispatch_check"}
+            return {"ok": True, "round": args.round, "submitted": True, "next_action": result["next_action"]}
         if result.get("fastpass") and values.get("review_on_pass"):
             clear_sha_cache()
             review = _create_review(root, Namespace(round=args.round, kind="PASS"))
@@ -219,7 +235,8 @@ def _check_tool(root, values):
                     **review, "next_action": "wait_human_in_chat"}
         if mode in ("verify", "auto_low"):
             machine = result.get("machine_verify") or {}
-            compact = {k: result[k] for k in ("ok", "round", "probes", "fastpass", "needs_llm_check", "reasons")
+            compact = {k: result[k] for k in ("ok", "round", "probes", "fastpass", "needs_llm_check", "reasons",
+                                              "next_action", "guidance")
                        if k in result}
             compact["machine"] = {k: machine[k] for k in ("verdict", "requirements", "error") if k in machine}
             if mode == "verify":

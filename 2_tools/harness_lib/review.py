@@ -17,7 +17,6 @@ from .core import (
     _committed_releases,
     _external_candidate_files,
     artifact_manifest,
-    check_assignment_admit,
     check_round_intent,
     clear_sha_cache,
     diff_round_line_stats,
@@ -43,15 +42,15 @@ from .core import (
     sha_file,
     sha_text,
     utc_now,
-    verify_evidence_index,
     write_atomic,
     write_intent_ack,
     write_json_atomic,
     make_identity,
 )
-from .probes import probe_evidence
+from .delivery import entry_files, file_links, release_message, review_message
+from .probes import independent_coverage, probe_evidence, probe_issues
 from .verify import latest_verify_summary
-from .workflow import _risk_tier, ensure_current_round, validate_checked_round
+from .workflow import _risk_tier, ensure_current_round, pass_evidence
 
 
 def _review_method(rdir: Path) -> str:
@@ -98,21 +97,15 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
     gaps = []
     probe_failures = {}
     probe_status = extra.get("probes")
+    standalone = independent_coverage(probe_status) if machine is None else set()
+    direct = (probe_status or {}).get("direct", {})
     if probe_status and not probe_status["ok"]:
-        reasons = {
-            "NEGATIVE_ACCEPTED": "检查也接受了错误样本，需修订判据",
-            "CANDIDATE_EQUALS_NEGATIVE": "真实候选与错误样本相同",
-            "EXPECTED_RESULT_MISMATCH": "真实候选未满足预期",
-            "CONTROL_ERROR": "对照执行异常，不能证明检查有效",
-        }
-        for name, result in probe_status.get("results", {}).items():
-            if result == "PASS":
-                continue
+        for name, reason in probe_issues(probe_status).items():
             rid = name.split("-", 1)[1]
-            probe_failures[rid] = reasons.get(result, "反例验证未通过")
-            gaps.append(f"- {name} {probe_failures[rid]}（{result}）。")
+            probe_failures[rid] = reason
+            gaps.append(f"- {name} {reason}。")
         if not probe_failures:
-            gaps.append("- 反例证据缺失或与本轮不一致，无法复核。")
+            gaps.append("- " + probe_status.get("error", "核验证据缺失或与本轮不一致，无法复核。"))
     if kind == "BLOCKED_GATE":
         gaps.append("- Gate 未通过，本轮尚未进入 Work / Check。")
     else:
@@ -121,7 +114,7 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
                 continue
             revs = ev_by_req.get(rid, [])
             m_st = (machine.get("requirements") or {}).get(rid) if machine else None
-            if not revs and m_st != "PASS":
+            if not revs and m_st != "PASS" and rid not in standalone:
                 gaps.append(f"- `{rid}` 缺少有效证据（machine={m_st or 'N/A'}）。")
             elif any(e.get("outcome") != "passed" for e in revs):
                 bad = [f"{e['id']}({e.get('outcome')})" for e in revs if e.get("outcome") != "passed"]
@@ -146,31 +139,26 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
     if unresolved_u:
         risk_flags.append(f"存在 {len(unresolved_u)} 项未决 U 事项")
     risk_line = "；".join(risk_flags) if risk_flags else "无明显风险信号。"
-    extra["risk_line"] = risk_line
-    extra["totals"] = tot
-
-    lines = [
-        f"# 验收：{extra.get('project', '<待命名>')}",
-        "",
-        f"结论：**{kind}**（实测检查 `{check_verdict}`）｜轮次：`{rdir.name}`｜风险分级：`{risk_tier}`｜自治轮数：{extra.get('rounds', 1)}",
-        "",
-        "## 产物与报告",
-        "",
-        f"- 产物目录：`3_runs/{rdir.name}/artifact/`"
-        + (f"（外部文件：{', '.join(ext_files)}）" if ext_files else ""),
-        "- 完整报告：`4_review/REVIEW.md`",
-        f"- 风险提示：{risk_line}",
-        "",
-        "## 需要你拍板",
-        "",
-    ]
+    lines = [f"检查 `{check_verdict}`｜风险分级 `{risk_tier}`｜累计 {extra.get('rounds', 1)} 轮", ""]
+    active_count = sum(info["status"] == "ACTIVE" for info in reqs.values())
     if kind == "PASS":
         method = _review_method(rdir) + "通过"
-        lines.append(f"- {method}。回复 **通过** 发布到 5_release/，或 **打回** 并附修改意见。")
         results = extra["probes"]["results"]
+        checks = (machine or {}).get("checks", {})
+        reused = sum(bool(item.get("reused_from")) for item in checks.values())
+        basis = [label.format(n) for n, label in (
+            (len(checks) - reused, "执行 {} 项检查"), (reused, "复用 {} 项结果"),
+            (len(results), "核对 {} 组正反样本"), (len(direct), "全文比对 {} 项"),
+        ) if n]
+        extra["summary"] = f"已核验 {active_count} 项需求，全部通过。"
         controls = [k[8:] for k in results if k.startswith("control-")]
         challenges = [k[7:] for k in results if k.startswith("review-")]
-        lines += ["", "## 反例验证", "", "以下检查均在独立副本上接受了当前候选，并拒绝了对应的错误样本。"]
+        lines += ["", "## 核验依据", ""]
+        lines.append(f"- {method}。{'、'.join(basis)}。")
+        if direct:
+            lines.append(f"- 已直接核对交付文件全文，覆盖 {', '.join(direct)}。")
+        if results:
+            lines.append("- 以下检查接受了当前候选，并拒绝了对应的错误样本。")
         if controls:
             lines.append(f"- 冻结计划中的原测试覆盖 {', '.join(controls)}。")
         if challenges:
@@ -179,10 +167,27 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
     elif kind == "BLOCKED_GATE":
         gate_text = read_text(rdir / "gate.md") if (rdir / "gate.md").is_file() else ""
         gate_missing = parse_fields(gate_text).get("未通过项", "见 gate.md 阻塞说明")
+        extra["summary"] = "还没开始制作，请先确认报告中缺少的信息。"
         lines.append(f"- Gate 阻塞（`PROTOCOL_BLOCKED`）：{gate_missing}。请直接在聊天框补充说明。")
     elif kind == "BLOCKED_STALL":
+        extra["summary"] = "同一问题反复出现，已暂停返工，请确认处理方向。"
         lines.append(f"- 触发停滞兜底：连续业务返工无收敛（failure_key: {', '.join(failure_keys) or '未标注'}），请直接给出人工方向。")
     else:
+        failing = [rid for rid, state in (machine or {}).get("requirements", {}).items() if state != "PASS"]
+        if probe_failures:
+            rid = next(iter(probe_failures))
+            extra["summary"] = f"{rid} {probe_failures[rid].split('（')[0]}"
+        elif (probe_status or {}).get("manual") or "NEEDS_REVIEW" in (machine or {}).get("requirements", {}).values():
+            pending = (probe_status or {}).get("manual") or [
+                rid for rid in failing if machine["requirements"][rid] == "NEEDS_REVIEW"
+            ]
+            extra["summary"] = "、".join(pending) + " 需人工判断，请明确验收依据"
+        elif failing:
+            extra["summary"] = f"{'、'.join(failing[:4])} 未核验通过，请查看报告中的缺口"
+        elif (probe_status or {}).get("input_issue"):
+            extra["summary"] = probe_status["error"]
+        else:
+            extra["summary"] = "复核证据不足，请查看报告中的缺口"
         lines.append("- 检查被阻塞（存在未验证项或环境故障），请确认缺口并给出下一步指示。")
 
     lines += ["", "## 缺口与未决事项", ""]
@@ -218,6 +223,9 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
             lines.append(f"| {rid} | {req_text} | {r_res} | {'/'.join(oracles)}: {ev_desc} |")
         elif m_st:
             lines.append(f"| {rid} | {req_text} | {m_st} | 机器验证 ({m_st}) |")
+        elif rid in standalone:
+            method = "独立全文核对" if rid in direct else "独立正反样本核验"
+            lines.append(f"| {rid} | {req_text} | PASS | {method} |")
         else:
             lines.append(f"| {rid} | {req_text} | UNVERIFIED | 人工/未登记 |")
 
@@ -265,41 +273,30 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
         f"check_agent：{check_agent}",
         f"Oracle 分布：{oracle_summary}",
         f"最终检查：3_runs/{rdir.name}/check.md",
-        f"证据索引：3_runs/{rdir.name}/evidence/index.md",
+        f"证据索引：3_runs/{rdir.name}/evidence/index.md" if ev_entries else
+        f"核验回执：3_runs/{rdir.name}/evidence/probe-receipt.json" if standalone else "证据索引：无",
         "</details>",
         "",
     ]
-    body = "\n".join(lines)
+    # The report travels with the project. Only the response needs machine-specific absolute links.
+    files = [] if kind == "BLOCKED_GATE" else entry_files(rdir, input_text, ext_files)
+    links = file_links(root, rdir, files, preview=True)
+    summary = []
+    if kind == "PASS":
+        summary.append("请查看 " + (links or f"[交付目录](../3_runs/{rdir.name}/artifact/)"))
+        summary.append(f"{extra['summary']} [核验详情](REVIEW.md)")
+        if risk_flags:
+            summary.append("请留意" + "，".join(risk_flags) + "。")
+        summary.append("满意请回复 **通过** 发布，或回复 **打回** 并说明要改的地方。")
+    else:
+        if links:
+            summary.append(f"未通过核验，草稿仅供查看 {links}")
+        summary.append(f"{extra['summary']} [查看原因](REVIEW.md)")
+    paragraph = "\n".join(summary)
+    extra.update(review_message(root, paragraph))
+    body = "\n".join([f"# 验收：{extra.get('project', '<待命名>')}", "", paragraph, "",
+                       f"风险提示：{risk_line}", "", *lines])
     return body, sha_text(body)
-
-
-def _pass_evidence(root: Path, rdir: Path, ident: dict) -> tuple[list[dict], dict | None, dict]:
-    """Review and approval must agree on the intent, candidate and evidence that passed."""
-    check_path = rdir / "check.md"
-    must(check_path.is_file(), 73, "缺少 check.md")
-    check = parse_fields(read_text(check_path))
-    must(check.get("结论") == "PASS", 74, "check.md 结论必须为 PASS")
-    admit = check_assignment_admit(root, rdir)
-    must(admit["ok"], 74, "本轮输入、派工或 Gate 校验失败", admit)
-    probes = validate_checked_round(rdir, ident, check)
-    evidence = verify_evidence_index(root, rdir)
-    must(evidence["ok"] and evidence["index_sha"] == ident["index_sha"], 74,
-         "证据索引或依赖已变更", {"errors": evidence["errors"]})
-    entries = evidence["entries"]
-    if (rdir / "verification.json").is_file() or any(e["id"].startswith("MV-") for e in entries):
-        must((rdir / "verification.lock.json").is_file(), 74, "机器证据缺少冻结计划")
-    machine = latest_verify_summary(root, rdir)
-    if machine is not None:
-        must(machine.get("verdict") == "PASS", 74, "机器验证未通过",
-             {"machine_verdict": machine.get("verdict"), "error": machine.get("error")})
-    active = {rid for rid, info in processed_requirements(read_text(rdir / "input.md")).items()
-              if info["status"] == "ACTIVE"}
-    failed = [e["id"] for e in entries if e.get("requirement_id") in active and e.get("outcome") != "passed"]
-    must(not failed, 74, "当前需求仍有未通过的证据", {"entries": failed})
-    covered = {e.get("requirement_id") for e in entries if e.get("outcome") == "passed"}
-    covered.update(rid for rid, status in (machine or {}).get("requirements", {}).items() if status == "PASS")
-    must(not active - covered, 74, "存在未获有效证据覆盖的 ACTIVE 需求", {"uncovered": sorted(active - covered)})
-    return entries, machine, probes
 
 
 def cmd_review(args) -> dict:
@@ -350,13 +347,16 @@ def _create_review(root: Path, args) -> dict:
         verdict = check_fields.get("结论")
         must(verdict in CHECK_VERDICTS, 74, "check 结论非法，不构成正式 CHECK")
         if kind == "PASS":
-            _, extra["machine_verify"], extra["probes"] = _pass_evidence(root, rdir, ident)
+            _, extra["machine_verify"], extra["probes"] = pass_evidence(root, rdir, ident)
         else:
             extra["machine_verify"] = latest_verify_summary(root, rdir)
-            if kind == "BLOCKED_CHECK" and (extra["machine_verify"] or {}).get("verdict", "PASS") == "PASS":
+            if kind == "BLOCKED_CHECK" and (extra["machine_verify"] or {}).get("verdict", "PASS") in ("PASS", "UNVERIFIED"):
                 try:
                     extra["probes"] = probe_evidence(root, rdir, check_agent, ident["artifact_sha"], ident["index_sha"])
-                except (HarnessError, OSError, ValueError, AttributeError, KeyError, TypeError):
+                except HarnessError as exc:
+                    extra["probes"] = {"ok": False, "error": exc.message, "manual": exc.details.get("manual", []),
+                                       "input_issue": bool(exc.details.get("source_mismatch") or exc.details.get("missing"))}
+                except (OSError, ValueError, AttributeError, KeyError, TypeError):
                     extra["probes"] = {"ok": False}
         rid = final_review_id(kind, ident["candidate_id"], ident["check_sha"], ident["index_sha"])
         extra["review_id"] = rid
@@ -367,21 +367,14 @@ def _create_review(root: Path, args) -> dict:
     write_atomic(root / "4_review" / "REVIEW.md", body)
     write_atomic(root / "4_review" / "decision.md", render_decision_md(kind, rid, review_sha))
 
-    tot = extra.get("totals") or {"files_changed": 0, "added_lines": 0, "deleted_lines": 0}
-    risk_line = extra.get("risk_line", "无明显风险信号。")
-    chat_summary = "\n".join([
-        f"结论：{kind}（{rdir.name}｜{_risk_tier(rdir)} 风险）",
-        f"产物目录：3_runs/{rdir.name}/artifact/",
-        f"验收报告：4_review/REVIEW.md（改动 {tot['files_changed']} 文件 +{tot['added_lines']}/-{tot['deleted_lines']} 行｜风险：{risk_line}）",
-        "请回复 **通过** 发布，或 **打回** 并附修改意见。" if kind == "PASS" else "请补充说明或打回修改。",
-    ])
     return {
         "review_id": rid,
         "review_sha": review_sha,
         "review_kind": kind,
         "review_path": "4_review/REVIEW.md",
         "artifact_path": f"3_runs/{rdir.name}/artifact/",
-        "chat_summary": chat_summary,
+        "deliverables": extra["deliverables"],
+        "chat_summary": extra["chat_summary"],
     }
 
 
@@ -450,7 +443,8 @@ def _finish_release(root: Path, hist: Path, release: Path, review_sha: str, deci
         f"release：{rel}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}",
     ])
     reset_review_entry(root)
-    return {"consumed": True, "outcome": "APPROVED", "release": rel, "vsa": f"{rel}/vsa.json"}
+    return {"consumed": True, "outcome": "APPROVED", "release": rel, "vsa": f"{rel}/vsa.json",
+            **release_message(root, rel)}
 
 
 def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: str, decision_sha: str, rdir: Path) -> dict:
@@ -492,7 +486,7 @@ def _stage_release(root: Path, rdir: Path, tmp: Path, prev_release: str,
          84, "发布过程中候选或证据发生变化")
     snapshot_sha, _ = artifact_manifest(tmp / "artifact", ident["mode_sensitive"], tmp / "external", ext_files)
     must(snapshot_sha == ident["artifact_sha"], 87, "发布副本与验收候选不一致")
-    ev_entries, machine, probes = _pass_evidence(root, rdir, ident)
+    ev_entries, machine, probes = pass_evidence(root, rdir, ident)
     released_at = utc_now()
     input_revision = ident["meta"].get("input_revision", "NONE")
     meta_lines = [
@@ -521,6 +515,8 @@ def _stage_release(root: Path, rdir: Path, tmp: Path, prev_release: str,
         for req_id, req_st in (machine.get("requirements") or {}).items():
             if req_st == "PASS":
                 req_set.add(req_id)
+    else:
+        req_set.update(independent_coverage(probes))
 
     vsa = {
         "vsa_version": "1.0",
@@ -534,6 +530,7 @@ def _stage_release(root: Path, rdir: Path, tmp: Path, prev_release: str,
         "input_sha": ident["input_sha"],
         "artifact_sha": ident["artifact_sha"],
         "external_files": ext_files,
+        "entry_files": entry_files(tmp, read_text(rdir / "input.md"), ext_files),
         "check_sha": ident["check_sha"],
         "index_sha": ident["index_sha"],
         "gate_sha": ident["gate_sha"],
@@ -543,6 +540,7 @@ def _stage_release(root: Path, rdir: Path, tmp: Path, prev_release: str,
         "check_agent": read_agent(rdir, "check_agent.txt"),
         "review_method": _review_method(rdir),
         "counterexamples": probes["results"],
+        "direct_text": probes["direct"],
         "probe_receipt_sha": sha_file(rdir / "evidence/probe-receipt.json"),
         "oracle_tiers": sorted(tier_set),
         "requirements_covered": sorted(req_set),
@@ -593,6 +591,8 @@ def _resume_claim(root: Path, action: str | None, expected: str | None = None) -
     if (hist / "outcome.md").is_file():
         outcome = parse_fields(read_text(hist / "outcome.md"))
         reset_review_entry(root)
+        if outcome.get("outcome") == "APPROVED":
+            outcome.update(release_message(root, outcome["release"]))
         return {"consumed": True, **outcome}
     decision = dec.get("决策", dec.get("decision"))
     if decision == "REJECT":
@@ -626,9 +626,11 @@ def cmd_decide(args) -> dict:
     if action == "confirm":
         must(expected is None, 80, "意图确认不接受 review_id")
         with locked(root / "2_tools" / ".harness.lock"):
-            rec = write_intent_ack(root, note=getattr(args, "feedback", ""))
+            rec = write_intent_ack(root, note=getattr(args, "feedback", ""),
+                                   expected=getattr(args, "intent_id", None))
             return {"ok": True, "confirmed": True, "intent_ack": rec}
 
+    must(getattr(args, "intent_id", None) is None, 80, "意图 ID 仅用于开工确认")
     with locked(root / "2_tools" / ".harness.lock"):
         decision_path = root / "4_review" / "decision.md"
         if not decision_path.is_file():
@@ -675,7 +677,7 @@ def cmd_decide(args) -> dict:
         must(dv == "APPROVE", 85, "未知 decision", {"decision": dv})
         must(kind == "PASS", 86, "只有 PASS Review 可以 APPROVE")
         rdir = _find_round_for_review(root, kind, rid, hint_round=fields.get("candidate_round"))
-        _pass_evidence(root, rdir, make_identity(root, rdir))
+        pass_evidence(root, rdir, make_identity(root, rdir))
         write_atomic(decision_path, dec_text)
         hist, dec_sha = claim_review(root, rid)
         return _execute_release_from_claim(root, hist, rid, review_sha, dec_sha, rdir)
