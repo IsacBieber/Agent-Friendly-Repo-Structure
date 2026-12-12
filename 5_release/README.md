@@ -1,13 +1,13 @@
 # 5_release
 
-仅在用户在聊天框明确确认「通过」后，由 `harness.py decide --action approve` 在 OS 锁内原子发布：
+用户在聊天框明确回复「通过」后，Main 将这份验收单的 ID 传给 `harness.py decide --action approve --review-id <该单ID>`。引擎在操作系统文件锁内核对 ID，原子发布以下内容。
 
 ```text
 5_release/
 └── release_NNN/
     ├── meta.md                 版本身份、supersedes 版本链与哈希锚点
     ├── artifact/               不可变正式产物快照
-    ├── vsa.json                交付凭证（Oracle 分布、覆盖需求、agent 身份）
+    ├── vsa.json                交付凭证（Oracle 分布、需求、角色、复核方式、反例结果和回执摘要）
     ├── external/               可选：声明在 artifact/ 外的外部交付文件
     └── external_manifest.json  可选：外部文件清单与哈希
 ```

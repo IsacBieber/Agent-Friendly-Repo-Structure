@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -13,18 +14,24 @@ from .core import (
     CHECK_VERDICTS,
     RISK_TIERS,
     HarnessError,
+    _committed_releases,
     _external_candidate_files,
-    _read_text_lines_safe,
     artifact_manifest,
     check_assignment_admit,
+    check_round_intent,
     clear_sha_cache,
     diff_round_artifacts,
     diff_round_line_stats,
+    ensure_decision_free,
     extract_failure_keys,
+    final_review_id,
+    gate_error,
     is_intent_confirmed,
+    locked,
     make_identity,
     must,
     parse_fields,
+    pending_claim,
     processed_requirements,
     raw_inputs,
     raw_prefix,
@@ -36,19 +43,20 @@ from .core import (
     round_dirs,
     sha_file,
     sha_text,
-    strip_html_comments,
     suggest_risk_tier,
     utc_now,
     verify_evidence_index,
     write_atomic,
 )
-from .core import lookup_ancestor_evidence
+from .probes import prepare_probes, probe_evidence, require_passed_probes
 from .verify import (
+    _indexed_attempt,
+    _read_plan_state,
+    _run_group,
     _v_failure_summary,
-    _v_load_plan,
-    _v_run_check,
     _v_tool_result,
     latest_verify_summary,
+    lookup_ancestor_evidence,
     run_verify_action,
 )
 
@@ -59,11 +67,9 @@ def _risk_tier(rdir: Path) -> str:
     return tier if tier in RISK_TIERS else "standard"
 
 
-def _has_blocking_u(rdir: Path) -> bool:
-    if not (rdir / "input.md").is_file():
-        return False
-    clean = strip_html_comments(read_text(rdir / "input.md"))
-    return bool(re.search(r"\[U\d+\]\[BLOCKING\]", clean))
+def _rework_limit(text: str) -> int:
+    match = re.search(r"最大业务返工轮数\s*[:：]\s*(\d+)", text)
+    return int(match.group(1)) if match else 3
 
 
 def _compute_stall(root: Path, start_round: Path | None, target_input_sha: str, max_rework: int) -> tuple[int, str | None]:
@@ -94,7 +100,7 @@ def _compute_stall(root: Path, start_round: Path | None, target_input_sha: str, 
         stall_reason = "max_rework"
     elif len(fail_key_chain) >= 2 and fail_key_chain[0] and fail_key_chain[0] == fail_key_chain[1]:
         stall_reason = "fixed_point"
-    elif len(fail_key_chain) >= 3 and fail_key_chain[0] and fail_key_chain[0] >= fail_key_chain[2]:
+    elif len(fail_key_chain) >= 3 and fail_key_chain[0] and fail_key_chain[0] == fail_key_chain[2]:
         stall_reason = "oscillation_2cycle"
     return fail_count, stall_reason
 
@@ -105,8 +111,11 @@ def cmd_status(args) -> dict:
     raw_path = root / "1_input" / "raw.md"
     proc_path = root / "1_input" / "processed.md"
     out = {"root": str(root), "protocol_version": "2.2.2", "rounds": [r.name for r in rounds], "anomalies": []}
+    hist = pending_claim(root)
+    if hist:
+        out.update(stage="DECISION", next_action="run_decide", review_id=hist.name)
+        return out
     cursor = "000"
-    max_rework = 3
     ptext = ""
     if proc_path.is_file():
         ptext = read_text(proc_path)
@@ -114,9 +123,7 @@ def cmd_status(args) -> dict:
         cur = fields.get("已处理至", "Input 000")
         m = re.search(r"(\d{3,})", cur)
         cursor = m.group(1) if m else "000"
-        m2 = re.search(r"最大业务返工轮数\s*[:：]\s*(\d+)", ptext)
-        if m2:
-            max_rework = int(m2.group(1))
+    max_rework = _rework_limit(ptext)
     raw_max = "000"
     if raw_path.is_file():
         _, sections = raw_inputs(raw_path)
@@ -141,7 +148,11 @@ def cmd_status(args) -> dict:
             out.update(stage="DECISION", next_action="run_decide", decision=dv, review_id=rid)
             return out
         if rid not in ("NONE", ""):
-            rk = parse_fields(read_text(review_path)).get("review_kind") if review_path.is_file() else dec.get("review_kind")
+            reviewed = parse_fields(read_text(review_path)) if review_path.is_file() else {}
+            rk = reviewed.get("review_kind", dec.get("review_kind"))
+            if rk == "PASS" and not is_intent_confirmed(root, reviewed.get("input_sha"))[0]:
+                out.update(stage="STALE_REVIEW", next_action="decide_stale", review_id=rid)
+                return out
             out.update(stage="WAIT_HUMAN", next_action="wait_human_in_chat", review_id=rid, review_kind=rk)
             return out
 
@@ -159,16 +170,21 @@ def cmd_status(args) -> dict:
         return out
 
     latest = rounds[-1]
-    ident = make_identity(root, latest)
     out["latest_round"] = latest.name
-    meta = ident["meta"]
+    if not (latest / "meta.md").is_file() or not (latest / "input.md").is_file():
+        out.update(stage="PROTOCOL_ANOMALY", next_action="freeze_fix")
+        out["anomalies"].append("轮次缺少 meta.md 或 input.md")
+        return out
+    meta = parse_fields(read_text(latest / "meta.md"))
+    input_sha = sha_file(latest / "input.md")
+    must(meta.get("round_id") == latest.name, 30, "meta.round_id 与目录不一致")
     risk_tier = _risk_tier(latest)
     out["risk_tier"] = risk_tier
     out["input_revision"] = meta.get("input_revision")
 
     if raw_max != "000" and proc_path.is_file():
         proc_sha = sha_file(proc_path)
-        if proc_sha != ident["input_sha"]:
+        if proc_sha != input_sha or not check_round_intent(root, meta, input_sha)[0]:
             confirmed, _ = is_intent_confirmed(root, proc_sha)
             s_tier, s_reasons = suggest_risk_tier(ptext)
             out["suggested_risk_tier"] = s_tier
@@ -182,36 +198,21 @@ def cmd_status(args) -> dict:
 
     work = latest / "work.md"
     check = latest / "check.md"
-    if not work.is_file():
-        confirmed, _ = is_intent_confirmed(root, ident["input_sha"])
-        out["intent_confirmed"] = confirmed
-        if not confirmed:
-            out.update(stage="WAIT_INTENT_CONFIRM", next_action="confirm_intent_in_chat")
-            return out
-
     gate_path = latest / "gate.md"
-    gate_verdict = None
     if gate_path.is_file():
         gate_fields = parse_fields(read_text(gate_path))
-        gate_verdict = gate_fields.get("结论")
-        out["gate_verdict"] = gate_verdict
-        if gate_fields.get("input_sha") not in (None, ident["input_sha"]):
-            out["anomalies"].append("gate.input_sha 与 input.md 不一致")
-    else:
-        ref = meta.get("gate_ref", "NONE")
-        if ref in ("NONE", ""):
-            if risk_tier == "high" or _has_blocking_u(latest):
-                out.update(stage="GATE", next_action="run_gate")
-                return out
-        else:
-            out["gate_reused_from"] = ref
-
-    if gate_verdict == "PROTOCOL_BLOCKED":
-        out.update(stage="BLOCKED_GATE", next_action="review_blocked_gate")
+        out["gate_verdict"] = gate_fields.get("结论")
+        if out["gate_verdict"] == "PROTOCOL_BLOCKED" and gate_fields.get("input_sha") == input_sha:
+            out.update(stage="BLOCKED_GATE", next_action="review_blocked_gate")
+            return out
+    problem = gate_error(latest, meta, input_sha)
+    if problem:
+        out["anomalies"].append(problem)
+        out.update(stage="GATE", next_action="run_gate")
         return out
 
     if meta.get("assignment_sha") and meta.get("assignment_sha") != "NONE":
-        if ident["assignment_sha"] != meta["assignment_sha"]:
+        if not (latest / "assignment.md").is_file() or sha_file(latest / "assignment.md") != meta["assignment_sha"]:
             out["anomalies"].append("assignment_sha 与 meta 冻结锚点不一致")
             out.update(stage="PROTOCOL_ANOMALY", next_action="freeze_fix")
             return out
@@ -220,7 +221,7 @@ def cmd_status(args) -> dict:
     parent_dir = (root / "3_runs" / parent_name) if parent_name not in ("NONE", "") else None
 
     if not work.is_file():
-        fail_count, stall_reason = _compute_stall(root, parent_dir, ident["input_sha"], max_rework)
+        fail_count, stall_reason = _compute_stall(root, parent_dir, input_sha, max_rework)
         out["consecutive_fail_rounds"] = fail_count
         if stall_reason:
             out.update(stage="BLOCKED_STALL", next_action="review_blocked_stall", stall_reason=stall_reason)
@@ -234,7 +235,9 @@ def cmd_status(args) -> dict:
 
     if not check.is_file():
         if (latest / "evidence" / "dispatch_check.json").is_file():
-            out.update(stage="CHECK", next_action="run_check")
+            path = read_dispatch(latest, "check").get("challenge_path")
+            out.update(stage="CHECK", next_action="run_check" if path and (root / path).is_file()
+                       else "prepare_challenge", challenge_path=path)
             return out
         if risk_tier == "low" and (latest / "verification.lock.json").is_file():
             out.update(stage="CHECK", next_action="run_low_fastpass")
@@ -250,8 +253,11 @@ def cmd_status(args) -> dict:
         out["anomalies"].append("check 结论非法；不构成正式 CHECK")
         out.update(stage="CHECK_INVALID", next_action="redo_check")
         return out
+    ident = make_identity(root, latest)
     if check_fields.get("artifact_sha") not in (None, ident["artifact_sha"]):
         out["anomalies"].append("check.artifact_sha 与当前 artifact 不一致")
+        out.update(stage="CHECK_INVALID", next_action="redo_check")
+        return out
 
     if verdict == "FAIL":
         fail_count, stall_reason = _compute_stall(root, latest, ident["input_sha"], max_rework)
@@ -261,6 +267,21 @@ def cmd_status(args) -> dict:
             return out
         out.update(stage="REWORK", next_action="dispatch_work_init")
     elif verdict == "PASS":
+        rid = final_review_id("PASS", ident["candidate_id"], ident["check_sha"], ident["index_sha"])
+        hist = root / "4_review/history" / rid
+        if (hist / "outcome.md").is_file():
+            outcome = parse_fields(read_text(hist / "outcome.md"))
+            if outcome.get("outcome") == "APPROVED":
+                out.update(stage="RELEASED", next_action="done", release=outcome["release"])
+            else:
+                out.update(stage="REVIEW_CLOSED", next_action="dispatch_work_init")
+            return out
+        try:
+            validate_checked_round(latest, ident, check_fields)
+        except HarnessError as exc:
+            out["anomalies"].append(exc.message)
+            out.update(stage="CHECK_INVALID", next_action="redo_check")
+            return out
         out.update(stage="REVIEW", next_action="generate_review")
     else:
         out.update(stage="BLOCKED", next_action="generate_blocked_review")
@@ -269,39 +290,81 @@ def cmd_status(args) -> dict:
 
 def _find_valid_parent_round(root: Path) -> tuple[Path | None, str | None]:
     for cand in reversed(round_dirs(root)):
-        cpath = cand / "check.md"
-        if not cpath.is_file():
+        if not all((cand / name).is_file() for name in ("check.md", "work.md", "meta.md", "input.md", "assignment.md")):
             continue
-        verdict = parse_fields(read_text(cpath)).get("结论")
-        if verdict in ("PASS", "FAIL"):
-            return cand, verdict
+        check = parse_fields(read_text(cand / "check.md"))
+        if check.get("结论") not in ("PASS", "FAIL") or not (cand / "artifact").is_dir():
+            continue
+        try:
+            ident = make_identity(root, cand)
+            validate_checked_round(cand, ident, check)
+        except (HarnessError, OSError, ValueError):
+            continue
+        return cand, check["结论"]
     return None, None
+
+
+def _validate_handoff(rdir: Path, work: dict, check: dict, artifact_sha: str) -> None:
+    if "session_sha" not in work and "work_dispatch_sha" not in check:
+        return  # Historical dispatch pair.
+    must(check.get("work_dispatch_sha") == sha_file(rdir / "evidence/dispatch_work.json"),
+         93, "派发 Check 后 Work 派工记录已变更")
+    must(artifact_sha and artifact_sha != "NONE" and check.get("artifact_sha") == artifact_sha,
+         93, "Check 派工时的候选与当前候选不一致，请重新派发 Check")
+    worker, reviewer = work.get("session_sha"), check.get("session_sha")
+    must(bool(worker) == bool(reviewer), 92, "请为 Work 和 Check 同时提供宿主会话 ID")
+    must(not worker or worker != reviewer, 92, "Work 与 Check 使用了同一个宿主会话")
+
+
+def validate_checked_round(rdir: Path, ident: dict, check: dict) -> dict | None:
+    """Validate the same handoff and seal before inheriting or accepting a candidate."""
+    work = parse_fields(read_text(rdir / "work.md")) if (rdir / "work.md").is_file() else {}
+    worker = read_agent(rdir, "work_agent.txt")
+    checker = read_agent(rdir, "check_agent.txt")
+    work_dispatch = read_dispatch(rdir, "work")
+    must(worker != "NONE" and worker == work_dispatch.get("agent") == work.get("work_agent"),
+         93, "Work 身份与派工或 work.md 不一致")
+    must(checker not in ("NONE", worker) and check.get("check_agent") == checker,
+         93, "Check 身份无效或与 check.md 不一致")
+    if checker == "deterministic-fastpass":
+        must(_risk_tier(rdir) == "low" and (rdir / "verification.lock.json").is_file(),
+             74, "确定性直通需要 low 风险及已冻结的验证计划")
+    else:
+        check_dispatch = read_dispatch(rdir, "check")
+        must(checker == check_dispatch.get("agent"), 93, "Check 身份与派工不一致")
+        _validate_handoff(rdir, work_dispatch, check_dispatch, ident["artifact_sha"])
+    must(ident["artifact_sha"] != "NONE" and work.get("artifact_sha") == check.get("artifact_sha") == ident["artifact_sha"],
+         74, "Work、Check 与当前候选的封存哈希不一致")
+    for key in ("input_sha", "assignment_sha"):
+        must(ident["meta"].get(key) == ident[key], 74, f"{key} 与 meta 冻结锚点不一致")
+    if "index_sha" in check:
+        must(check["index_sha"] == ident["index_sha"], 74, "Check 后证据索引已变更")
+    if check.get("结论") == "PASS":
+        return require_passed_probes(rdir.parent.parent, rdir, ident, checker)
+    return None
 
 
 def _scaffold_next_round(root: Path, round_arg: str | None, risk_tier_arg: str, goal_arg: str) -> Path:
     proc_path = root / "1_input" / "processed.md"
     must(proc_path.is_file(), 24, "缺少 1_input/processed.md，无法自动建轮")
-    proc_text = read_text(proc_path)
+    proc_text = proc_path.read_bytes().decode("utf-8")
     p_fields = parse_fields(proc_text)
     cursor_str = p_fields.get("已处理至", "Input 000")
     m = re.search(r"(\d{3,})", cursor_str)
     cursor = m.group(1) if m else "000"
-    raw_path = root / "1_input" / "raw.md"
-    if raw_path.is_file():
-        _, sections = raw_inputs(raw_path)
-        nums = [s[0] for s in sections]
-        raw_max = nums[-1] if nums else "000"
-        must(raw_max == "000" or int(raw_max) == int(cursor), 25,
-             f"存在未整理的新输入 Input {raw_max}，请先更新 processed.md")
-
-    confirmed, cinfo = is_intent_confirmed(root)
+    input_sha = sha_text(proc_text)
+    confirmed, cinfo = is_intent_confirmed(root, input_sha)
     must(confirmed, 95, "尚未获得用户确认意图（请先发 4 行意图对齐并在用户回开工后执行 decide --action confirm）", cinfo)
+    reqs = processed_requirements(proc_text)
+    active_ids = [rid for rid, info in reqs.items() if info["status"] == "ACTIVE"]
+    must(bool(active_ids), 26, "processed.md 中没有任何 [R*][ACTIVE] 需求，无法自动建轮")
 
     existing = round_dirs(root)
     if round_arg:
         must(bool(re.fullmatch(r"round_\d{3,}", round_arg)), 41, "非法 round 命名，必须为 round_NNN")
         rdir = root / "3_runs" / round_arg
         must(not rdir.exists(), 41, f"{round_arg} 已存在，不能重复 --init")
+        must(not existing or int(round_arg[6:]) > int(existing[-1].name[6:]), 41, "新轮次编号须递增")
     else:
         nums = [int(p.name.split("_")[1]) for p in existing]
         nxt = (max(nums) + 1) if nums else 1
@@ -309,31 +372,18 @@ def _scaffold_next_round(root: Path, round_arg: str | None, risk_tier_arg: str, 
 
     parent_dir, parent_verdict = _find_valid_parent_round(root)
     parent_name = parent_dir.name if parent_dir else "NONE"
-    art_dir = rdir / "artifact"
-    ev_dir = rdir / "evidence"
-    ev_dir.mkdir(parents=True, exist_ok=True)
-    if parent_dir and (parent_dir / "artifact").is_dir():
-        ignore_fn = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache")
-        shutil.copytree(parent_dir / "artifact", art_dir, ignore=ignore_fn)
-    else:
-        art_dir.mkdir(parents=True, exist_ok=True)
-
-    input_path = rdir / "input.md"
-    write_atomic(input_path, proc_text)
-    input_sha = sha_file(input_path)
-
-    if risk_tier_arg in ("low", "standard", "high"):
+    if parent_verdict == "FAIL":
+        count, stall = _compute_stall(root, parent_dir, input_sha, _rework_limit(proc_text))
+        must(not stall, 96, "连续返工未收敛，请先处理 BLOCKED_STALL",
+             {"round": parent_name, "stall_reason": stall, "consecutive_fail_rounds": count})
+    risk_tier, _ = suggest_risk_tier(proc_text)
+    if risk_tier_arg in RISK_TIERS and RISK_TIERS.index(risk_tier_arg) > RISK_TIERS.index(risk_tier):
         risk_tier = risk_tier_arg
-    else:
-        risk_tier, _ = suggest_risk_tier(proc_text)
 
-    reqs = processed_requirements(proc_text)
-    active_ids = [rid for rid, info in reqs.items() if info["status"] == "ACTIVE"]
-    must(bool(active_ids), 26, "processed.md 中没有任何 [R*][ACTIVE] 需求，无法自动建轮")
     r_lines = [f"- [{rid}] {reqs[rid]['text']}" for rid in active_ids]
     goal_line = (goal_arg or "").strip() or f"实现并交付 {'、'.join(active_ids)}，确保通过本轮验收检查。"
     extra_rework = []
-    if parent_dir and parent_verdict == "FAIL" and (parent_dir / "check.md").is_file():
+    if parent_dir and parent_verdict == "FAIL" and not _has_heldout_checks(parent_dir):
         fkeys = sorted(extract_failure_keys(read_text(parent_dir / "check.md")))
         extra_rework = ["", "## 上轮未通过项（来自 " + parent_name + "）", f"- failure_key：{', '.join(fkeys) or '见 Check 结论'}"]
 
@@ -355,21 +405,31 @@ def _scaffold_next_round(root: Path, round_arg: str | None, risk_tier_arg: str, 
         *extra_rework,
         "",
     ]
-    assign_path = rdir / "assignment.md"
-    write_atomic(assign_path, "\n".join(assign_lines))
-    assign_sha = sha_file(assign_path)
-
+    assignment = "\n".join(assign_lines)
     meta_lines = [
         f"round_id：{rdir.name}",
         f"parent_round：{parent_name}",
         f"risk_tier：{risk_tier}",
         f"input_revision：Input {cursor}",
         f"input_sha：{input_sha}",
-        f"assignment_sha：{assign_sha}",
+        f"raw_prefix_sha：{cinfo['ack']['raw_prefix_sha']}",
+        f"assignment_sha：{sha_text(assignment)}",
         "gate_ref：NONE",
         "",
     ]
-    write_atomic(rdir / "meta.md", "\n".join(meta_lines))
+    rdir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=rdir.parent, prefix=".init-") as tmp:
+        stage = Path(tmp) / rdir.name
+        (stage / "evidence").mkdir(parents=True)
+        if parent_dir:
+            ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache")
+            shutil.copytree(parent_dir / "artifact", stage / "artifact", ignore=ignore, symlinks=True)
+        else:
+            (stage / "artifact").mkdir()
+        write_atomic(stage / "input.md", proc_text)
+        write_atomic(stage / "assignment.md", assignment)
+        write_atomic(stage / "meta.md", "\n".join(meta_lines))
+        stage.rename(rdir)
     return rdir
 
 
@@ -387,11 +447,12 @@ def _build_rework_continuation(root: Path, rdir: Path) -> str:
     if c_fields.get("结论") != "FAIL":
         return ""
 
-    fkeys = sorted(extract_failure_keys(c_text))
     lines = [f"[上轮失败与负向约束（来自 {p_name}，勿重复旧错）]"]
-    lines.append(f"- 失败 key：{', '.join(fkeys) or 'NONE'}")
-    if c_fields.get("未通过项") not in (None, "", "NONE", "无"):
-        lines.append(f"- Check 未通过项：{c_fields['未通过项']}")
+    if not _has_heldout_checks(p_dir):
+        fkeys = sorted(extract_failure_keys(c_text))
+        lines.append(f"- 失败 key：{', '.join(fkeys) or 'NONE'}")
+        if c_fields.get("未通过项") not in (None, "", "NONE", "无"):
+            lines.append(f"- Check 未通过项：{c_fields['未通过项']}")
 
     summary = latest_verify_summary(root, p_dir)
     if summary and isinstance(summary.get("checks"), dict):
@@ -399,7 +460,7 @@ def _build_rework_continuation(root: Path, rdir: Path) -> str:
             if info.get("status") not in ("FAIL", "CHECK_ERROR"):
                 continue
             if info.get("heldout"):
-                lines.append(f"- 盲测用例 {cid} 未通过：{info.get('note', '检查失败')}（隐藏测试路径已隔离）")
+                lines.append(f"- 盲测未通过（{info['status']}），请按原始验收标准检查边界条件。")
             else:
                 fsum = (info.get("failure_summary") or info.get("note") or "").strip()
                 first_lines = " | ".join(fsum.splitlines()[:6])
@@ -446,9 +507,29 @@ def _format_objective_diff(root: Path, rdir: Path) -> str:
     return "\n".join(lines)
 
 
+def ensure_current_round(root: Path, rdir: Path) -> None:
+    rounds = round_dirs(root)
+    must(rounds and rdir == rounds[-1], 70, "只能更新当前轮次，历史轮次的证据已封存")
+    releases = _committed_releases(root)
+    if releases:
+        meta = releases[-1] / "meta.md"
+        must(meta.is_file() and parse_fields(read_text(meta)).get("candidate_round") != rdir.name,
+             70, "该轮已发布或发布记录不完整，请查看 status")
+
+
 def cmd_dispatch(args) -> dict:
     root = Path(args.root).resolve()
+    with locked(root / "2_tools" / ".harness.lock"):
+        return _dispatch(root, args)
+
+
+def _dispatch(root: Path, args) -> dict:
     role = args.role
+    session_id = getattr(args, "session_id", None)
+    if session_id is not None:
+        must(session_id.strip(), 92, "宿主会话 ID 不能为空")
+    binding = {"session_sha": sha_text(session_id.strip()) if session_id else None}
+    ensure_decision_free(root)
     if getattr(args, "init", False):
         must(role == "work", 93, "只有 --role work 支持 --init 自动建轮")
         rdir = _scaffold_next_round(
@@ -463,9 +544,11 @@ def cmd_dispatch(args) -> dict:
         round_name = args.round
         rdir = root / "3_runs" / round_name
         must(rdir.is_dir(), 40, "Round 不存在", {"round": round_name})
+        ensure_current_round(root, rdir)
 
     dispatch_file = rdir / "evidence" / ("dispatch_%s.json" % role)
     existing = read_dispatch(rdir, role)
+    must(not existing.get("session_sha") or session_id, 92, "重新派工需要继续提供宿主会话 ID")
     if dispatch_file.is_file() and not getattr(args, "force", False):
         raise HarnessError(
             94,
@@ -478,12 +561,18 @@ def cmd_dispatch(args) -> dict:
     token = uuid.uuid4().hex[:6]
     agent = "%s-%s-%s" % (role, round_name, token)
     dispatch_id = sha_text("|".join([role, round_name, agent, utc_now()]))[:32]
-    ident = make_identity(root, rdir)
-
-    if role == "work":
-        confirmed, cinfo = is_intent_confirmed(root, ident["input_sha"])
-        must(confirmed, 95, "当前需求尚未获用户确认意图（请先对齐并运行 decide --action confirm）", cinfo)
-    else:
+    meta = parse_fields(read_text(rdir / "meta.md"))
+    must(meta.get("round_id") == round_name, 30, "meta.round_id 与目录不一致")
+    input_sha = sha_file(rdir / "input.md")
+    risk_tier = _risk_tier(rdir)
+    if getattr(args, "init", False) and gate_error(rdir, meta, input_sha):
+        return {"ok": True, "stage": "GATE", "next_action": "run_gate", "scaffolded": True,
+                "round": round_name, "risk_tier": risk_tier, "input_sha": input_sha}
+    admit = check_assignment_admit(root, rdir)
+    must(admit["ok"], 95, "派工前置检查未通过", admit)
+    gate_path = rdir / "gate.md"
+    gate_sha = sha_file(gate_path) if gate_path.is_file() else "NONE"
+    if role == "check":
         work_dispatch = read_dispatch(rdir, "work")
         must(bool(work_dispatch), 93, "必须先派发 Work 子代理（dispatch --role work）")
         work_md = rdir / "work.md"
@@ -494,11 +583,14 @@ def cmd_dispatch(args) -> dict:
             "work.md 的 work_agent 与 Work dispatch 不一致，无法派发 Check",
         )
         must(work_dispatch.get("agent") != agent, 92, "Work 与 Check 不能是同一身份")
+        artifact_sha = make_identity(root, rdir)["artifact_sha"]
+        must(parse_fields(read_text(work_md)).get("artifact_sha") == artifact_sha, 93, "Work 提交后候选已变更")
+        binding.update(artifact_sha=artifact_sha, work_dispatch_sha=sha_file(rdir / "evidence/dispatch_work.json"))
+        _validate_handoff(rdir, work_dispatch, binding, artifact_sha)
         check_agent_path = rdir / "evidence" / "check_agent.txt"
         if getattr(args, "force", False) and check_agent_path.is_file():
             shutil.move(str(check_agent_path), str(rdir / "evidence" / f"check_agent_archived_{token}.txt"))
 
-    risk_tier = _risk_tier(rdir)
     entry_script = root / "2_tools" / "harness.py"
     if not entry_script.is_file():
         entry_script = Path(__file__).resolve().parent.parent / "harness.py"
@@ -524,11 +616,17 @@ def cmd_dispatch(args) -> dict:
         work_dispatch = read_dispatch(rdir, "work")
         w_agent = work_dispatch.get("agent")
         w_did = work_dispatch.get("dispatch_id")
+        challenge_path = f"3_runs/{round_name}/evidence/challenge-{dispatch_id}.json"
+        binding["challenge_path"] = challenge_path
         diff_block = _format_objective_diff(root, rdir)
         prompt = (
             "[静态协议]\n"
             "- 角色：Check（严格 Reasoning-Blind）；禁止读或引用 work.md 自述当证据，禁改 artifact/，禁写 REVIEW.md/decision.md。\n"
-            "- 审查两步法（Outcome not Path）：1. 先结合客观 Diff 提炼 3–5 条最高风险验收原则；2. 仅按命令输出与代码事实裁决，FAIL 必附 `file:line` 或可复现输出及 `failure_key`，严禁风格挑刺。\n"
+            "- 先读 1_input/raw.md 的原话，再核对 input.md 的 ACTIVE 需求。预先写出预期和最容易漏判的错误样例。不要读取原测试、前轮报告或 Work 的推理来制定判据。\n"
+            f"- 在运行检查前写 {challenge_path}，每条 ACTIVE 需求一项。格式示例（替换全部示例值）\n"
+            '- {"R1":{"source":"原话摘录","risk":"可能漏判的具体错误","target":"artifact/文件名","equals":"预期全文","bad":"应拒绝的错误文件全文"}}\n'
+            "- 验证程序行为时可加 argv，使用 {python} 和独立的 {target} 参数。引擎在临时副本上分别执行，要求正常退出且仅真实样本的标准输出等于 equals。只使用无副作用的本地命令。\n"
+            "- 仅在命令返回 ok=true 且 probes.ok=true、逐项符合原始要求时才可判 PASS。若反例也通过或工具异常，标 BLOCKED 并指出验证缺口。实际错误标 FAIL，附可复现证据和 failure_key。\n"
             f"- 交付：独立写 3_runs/{round_name}/check.md（含 `结论：PASS|FAIL|BLOCKED`、`artifact_sha：<sha>`、`check_agent：{agent}`，失败标 `failure_key`）。\n"
             "[本轮任务]\n"
             f"round：{round_name}｜risk_tier：{risk_tier}｜agent：{agent}｜dispatch_id：{dispatch_id}｜work={w_agent}\n"
@@ -537,11 +635,13 @@ def cmd_dispatch(args) -> dict:
             f"{diff_block}"
         )
     record = {
+        **binding,
         "role": role,
         "round": round_name,
         "agent": agent,
         "dispatch_id": dispatch_id,
         "risk_tier": risk_tier,
+        "gate_sha": gate_sha,
         "created_at": utc_now(),
         "prompt": prompt,
     }
@@ -556,6 +656,7 @@ def cmd_dispatch(args) -> dict:
         "dispatch_id": dispatch_id,
         "risk_tier": risk_tier,
         "prompt": prompt,
+        **({"challenge_path": challenge_path} if role == "check" else {}),
     }
 
 
@@ -579,15 +680,12 @@ def _changed_files_for_round(root: Path, rdir: Path) -> tuple[list[str], list[st
     if ext_files:
         prev_cand = {}
         if p_dir and (p_dir / "evidence").is_dir():
-            runs = sorted(
-                (p for p in (p_dir / "evidence").glob("run-*") if p.is_dir() and (p / "receipt.json").is_file()),
-                key=lambda p: p.stat().st_mtime,
-            )
-            if runs:
-                try:
-                    prev_cand = read_json(runs[-1] / "receipt.json").get("candidate") or {}
-                except (OSError, ValueError):
-                    prev_cand = {}
+            try:
+                attempt = _indexed_attempt(p_dir)
+                if attempt:
+                    prev_cand = read_json(attempt / "receipt.json").get("candidate") or {}
+            except (OSError, ValueError):
+                prev_cand = {}
         if prev_cand:
             cur_cand = {f: sha_file(root / f) for f in ext_files if (root / f).is_file()}
             rdir_prefix = f"3_runs/{rdir.name}/"
@@ -621,13 +719,35 @@ def _evaluate_round_check(
     if require_freeze_if_plan and has_plan and not has_lock:
         raise HarnessError(51, "存在 verification.json 但未冻结，请先运行 check --freeze")
 
-    machine = run_verify_action(root, rdir, "run", fail_fast=fail_fast) if has_lock else None
+    work_path = rdir / "work.md"
+    work_sha = parse_fields(read_text(work_path)).get("artifact_sha") if work_path.is_file() else "NONE"
+    prepared = None
+    probes = {"ok": False, "error": "未满足反例验证前置条件"}
+    if admit["ok"] and work_sha == sha_start:
+        try:
+            prepared = prepare_probes(root, rdir, check_agent, pin=True)
+        except HarnessError as exc:
+            probes = {"ok": False, "error": exc.message, "details": exc.details}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            probes = {"ok": False, "error": str(exc)}
+    machine = None
+    if has_lock:
+        if prepared is not None:
+            machine = run_verify_action(root, rdir, "run", fail_fast=fail_fast)
+        else:
+            machine = {"verdict": "INVALID", "error": probes["error"]}
+    if prepared is not None and (machine is None or machine.get("verdict") == "PASS"):
+        index = rdir / "evidence/index.md"
+        try:
+            probes = probe_evidence(root, rdir, check_agent, sha_start,
+                                    sha_file(index) if index.is_file() else "NONE", prepared)
+        except HarnessError as exc:
+            probes = {"ok": False, "error": exc.message, "details": exc.details}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            probes = {"ok": False, "error": str(exc)}
     clear_sha_cache()
     sha_end, _ = artifact_manifest(artifact, mode_sensitive=mode_sensitive, root=root, external_files=ext_files)
     ev = verify_evidence_index(root, rdir)
-
-    work_path = rdir / "work.md"
-    work_sha = parse_fields(read_text(work_path)).get("artifact_sha") if work_path.is_file() else "NONE"
     toctou_ok = sha_start == sha_end
     sealed = (work_sha not in (None, "", "NONE") and work_sha == sha_start and toctou_ok)
     seal = {
@@ -644,6 +764,7 @@ def _evaluate_round_check(
         "seal": seal,
         "manifest": manifest,
         "machine": machine,
+        "probes": probes,
         "ev": ev,
     }
 
@@ -655,9 +776,9 @@ def _run_precheck(root: Path, rdir: Path, mode_sensitive: bool) -> dict:
     t0_results = {}
     remediation = []
     skipped_heldout = 0
-    if (rdir / "verification.json").is_file():
+    if admit["ok"] and ((rdir / "verification.json").is_file() or (rdir / "verification.lock.json").is_file()):
         try:
-            plan, _, _ = _v_load_plan(root, rdir)
+            plan, _, _ = _read_plan_state(root, rdir)
             t0_checks = []
             for c in plan["checks"]:
                 if c.get("heldout"):
@@ -667,11 +788,13 @@ def _run_precheck(root: Path, rdir: Path, mode_sensitive: bool) -> dict:
                     t0_checks.append(c)
             with tempfile.TemporaryDirectory(prefix="precheck-") as tmp:
                 tdir = Path(tmp)
+                records = _run_group(root, t0_checks, tdir)
                 for chk in t0_checks:
                     folder = tdir / chk["id"]
-                    rec = _v_run_check(root, chk, folder)
-                    st, note = _v_tool_result(chk["tool"], folder, rec["returncode"], chk)
-                    fs = _v_failure_summary(chk["tool"], folder, st, note) if st != "PASS" else ""
+                    rec = records[chk["id"]]
+                    details = []
+                    st, note = _v_tool_result(chk["tool"], folder, rec["returncode"], chk, details)
+                    fs = _v_failure_summary(chk["tool"], folder, st, note, details)
                     t0_results[chk["id"]] = {"status": st, "note": note, "failure_summary": fs}
                     if st != "PASS":
                         remediation.append(f"{chk['id']}: {note}")
@@ -706,6 +829,7 @@ def _run_precheck(root: Path, rdir: Path, mode_sensitive: bool) -> dict:
 
 
 def _run_auto_low(root: Path, rdir: Path, mode_sensitive: bool, fail_fast: bool) -> dict:
+    must(not (rdir / "evidence/dispatch_check.json").exists(), 93, "已派发 Check，请由当前复核者完成检查")
     must(_risk_tier(rdir) == "low", 52, "只有 meta.md 声明 risk_tier: low 的轮次才允许 --auto-low")
     work_dispatch = read_dispatch(rdir, "work")
     must(bool(work_dispatch), 93, "缺少 Work dispatch：先运行 dispatch --role work 并派发子代理")
@@ -715,58 +839,46 @@ def _run_auto_low(root: Path, rdir: Path, mode_sensitive: bool, fail_fast: bool)
     must(w_agent == work_dispatch.get("agent"), 93, "work.md 的 work_agent 与 Work dispatch 不一致")
     must((rdir / "verification.lock.json").is_file(), 51, "--auto-low 需要已冻结的 verification.lock.json")
 
-    res = _evaluate_round_check(root, rdir, mode_sensitive, fail_fast, w_agent, "deterministic-fastpass")
-    admit, seal, machine, ev = res["admit"], res["seal"], res["machine"], res["ev"]
-    input_text = read_text(rdir / "input.md") if (rdir / "input.md").is_file() else ""
-    active_reqs = [rid for rid, info in processed_requirements(input_text).items() if info["status"] == "ACTIVE"]
-    m_reqs = (machine or {}).get("requirements") or {}
-    all_reqs_passed = bool(active_reqs) and all(m_reqs.get(rid) == "PASS" for rid in active_reqs)
-
+    input_text = read_text(rdir / "input.md")
     changed_paths, ext_files, deleted_count = _changed_files_for_round(root, rdir)
     changed_count = len(changed_paths)
     inferred_tier, tier_reasons = suggest_risk_tier(
         input_text, changed_files=changed_paths, external_files=ext_files, deleted_files=deleted_count
     )
+    reasons = []
+    if changed_count > 3:
+        reasons.append(f"changed_files={changed_count}>3")
+    if deleted_count > 0:
+        reasons.append(f"deleted_files={deleted_count}")
+    if inferred_tier != "low":
+        reasons.append(f"escalated_{inferred_tier}:{','.join(tier_reasons)}")
+    escalation = {
+        "ok": False, "mode": "auto_low", "fastpass": False, "needs_llm_check": True,
+        "reasons": reasons, "changed_files_count": changed_count,
+    }
+    if reasons:
+        return {**escalation, "machine_verify": None}
 
-    eligible = (
-        admit["ok"]
-        and seal["sealed"]
-        and machine is not None
-        and machine.get("verdict") == "PASS"
-        and ev["ok"]
-        and all_reqs_passed
-        and changed_count <= 3
-        and deleted_count == 0
-        and inferred_tier != "high"
-    )
-    if not eligible:
-        reasons = []
-        if not admit["ok"]:
-            reasons.append("admit_failed")
-        if not seal["sealed"]:
-            reasons.append("seal_mismatch")
-        if not machine or machine.get("verdict") != "PASS":
-            reasons.append("machine_verify_not_pass")
-        if not ev["ok"]:
-            reasons.append("evidence_index_invalid")
-        if not all_reqs_passed:
-            reasons.append("active_requirements_uncovered")
-        if changed_count > 3:
-            reasons.append(f"changed_files={changed_count}>3")
-        if deleted_count > 0:
-            reasons.append(f"deleted_files={deleted_count}")
-        if inferred_tier == "high":
-            reasons.append(f"escalated_high:{','.join(tier_reasons)}")
+    res = _evaluate_round_check(root, rdir, mode_sensitive, fail_fast, w_agent, "deterministic-fastpass")
+    admit, seal, machine, ev = res["admit"], res["seal"], res["machine"], res["ev"]
+    active_reqs = [rid for rid, info in processed_requirements(input_text).items() if info["status"] == "ACTIVE"]
+    m_reqs = (machine or {}).get("requirements") or {}
+    escalation["probes"] = res["probes"]
+    if not res["probes"]["ok"]:
+        reasons.append("counterexample_not_verified")
+    if not admit["ok"]:
+        reasons.append("admit_failed")
+    if not seal["sealed"]:
+        reasons.append("seal_mismatch")
+    if not machine or machine.get("verdict") != "PASS":
+        reasons.append("machine_verify_not_pass")
+    if not ev["ok"]:
+        reasons.append("evidence_index_invalid")
+    if not active_reqs or any(m_reqs.get(rid) != "PASS" for rid in active_reqs):
+        reasons.append("active_requirements_uncovered")
+    if reasons:
         return {
-            "ok": False,
-            "mode": "auto_low",
-            "fastpass": False,
-            "needs_llm_check": True,
-            "reasons": reasons,
-            "changed_files_count": changed_count,
-            "admit": admit,
-            "seal": seal,
-            "machine_verify": machine,
+            **escalation, "admit": admit, "seal": seal, "machine_verify": machine,
             "evidence": {"checked": ev["checked"], "ok": ev["ok"], "errors": ev["errors"], "index_sha": ev["index_sha"]},
         }
 
@@ -787,6 +899,7 @@ def _run_auto_low(root: Path, rdir: Path, mode_sensitive: bool, fail_fast: bool)
         "## 判定",
         "",
         f"- 低风险确定性直通：ACTIVE 需求（{', '.join(active_reqs)}）全部通过，改动文件数 {changed_count} <= 3。",
+        f"- 正确样本通过且错误样本被拒绝，已验证 {len(res['probes']['results'])} 组对照。",
         "",
     ]
     write_atomic(rdir / "check.md", "\n".join(check_lines))
@@ -794,6 +907,7 @@ def _run_auto_low(root: Path, rdir: Path, mode_sensitive: bool, fail_fast: bool)
         "ok": True,
         "mode": "auto_low",
         "fastpass": True,
+        "probes": res["probes"],
         "needs_llm_check": False,
         "changed_files_count": changed_count,
         "round": rdir.name,
@@ -806,16 +920,29 @@ def _run_auto_low(root: Path, rdir: Path, mode_sensitive: bool, fail_fast: bool)
 
 def cmd_check(args) -> dict:
     root = Path(args.root).resolve()
+    must(re.fullmatch(r"round_\d{3,}", args.round), 41, "非法轮次名称")
     rdir = root / "3_runs" / args.round
     must(rdir.is_dir(), 40, "Round 不存在", {"round": args.round})
+    if getattr(args, "reuse_key", None):
+        return lookup_ancestor_evidence(root, rdir, args.reuse_key)
+    with checked_round(root, rdir):
+        return _check_current(root, rdir, args)
 
+
+@contextmanager
+def checked_round(root: Path, rdir: Path):
+    """One writer per workspace across CLI processes and MCP connections."""
+    with locked(root / "2_tools" / ".harness.lock"):
+        ensure_decision_free(root)
+        ensure_current_round(root, rdir)
+        yield
+
+
+def _check_current(root: Path, rdir: Path, args) -> dict:
     if getattr(args, "freeze", False):
         res = run_verify_action(root, rdir, "freeze")
         res["ok"] = res.get("verdict") == "FROZEN"
         return res
-
-    if getattr(args, "reuse_key", None):
-        return lookup_ancestor_evidence(root, rdir, args.reuse_key)
 
     mode_sensitive = _mode_sensitive_flag(args, rdir)
     if getattr(args, "precheck", False):
@@ -837,6 +964,7 @@ def cmd_check(args) -> dict:
     must((rdir / "work.md").is_file(), 93, "缺少 work.md：Work 子代理尚未提交")
     work_fields = parse_fields(read_text(rdir / "work.md"))
     must(work_fields.get("work_agent") == args.work_agent, 93, "work.md 的 work_agent 与 Work dispatch 不一致")
+    _validate_handoff(rdir, work_dispatch, check_dispatch, work_fields.get("artifact_sha"))
 
     record_agent(rdir, "work_agent.txt", args.work_agent)
     record_agent(rdir, "check_agent.txt", args.check_agent)
@@ -848,10 +976,12 @@ def cmd_check(args) -> dict:
     write_atomic(rdir / "evidence" / "artifact.manifest", res["manifest"])
     machine = res["machine"]
     ev = res["ev"]
-    ok = res["admit"]["ok"] and res["seal"]["sealed"] and ev["ok"] and (machine is None or machine.get("verdict") == "PASS")
+    ok = (res["admit"]["ok"] and res["seal"]["sealed"] and ev["ok"] and res["probes"]["ok"]
+          and (machine is None or machine.get("verdict") == "PASS"))
     return {
         "ok": ok,
         "round": args.round,
+        "probes": res["probes"],
         "admit": res["admit"],
         "seal": res["seal"],
         "machine_verify": machine,

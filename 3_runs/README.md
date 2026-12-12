@@ -16,6 +16,10 @@
     └── evidence/
         ├── artifact.manifest 确定性封存清单（含外部 candidate_files）
         ├── index.md          单项证据明细（机器检查自动同步 + 人工/脚本条目）
+        ├── challenge-<派工ID>.json       独立预期、原话依据与反例
+        ├── challenge-<派工ID>.lock.json  首次执行前锁定的判据摘要
+        ├── probe-receipt.json            当前成对验证的证据回执
+        ├── probe-*/                      actual/、negative/ 两份输出
         ├── scripts/          本轮验证脚本
         └── ...               dispatch_*.json、run-*/receipt.json、原始输出
 ```
@@ -28,7 +32,7 @@
 - **封存**：`check` 在执行验证前后双算 `artifact_manifest` 防 TOCTOU，`work.md` 声明的 `artifact_sha` 必须精确一致且不得省略。
 - **父产物**：新 Round 只继承最近一个结论为 PASS 或 FAIL、身份一致且 artifact 哈希匹配的合法 Check Round；BLOCKED 与无效 check 排除，Release 不作为父对象。
 - **正式结论**：`check.md` 只允许 `PASS / FAIL / BLOCKED`。
-- **证据复用按验证项**：`evidence_key` 匹配且非 `fresh: true` 才可跨祖先轮复用；支持按 `watch_paths` Diff 影响的机器验证 Early Cutoff。
+- **复用边界**。只有候选、输入快照、验证计划中的相关判据和检查依赖未变化时才考虑复用。显式查询 `evidence_key` 同样受限。正反样本每轮重新执行，详见[验证说明](../2_tools/README.md)。
 - **check_agent 写权限**：当前 `evidence/**`、最终 `check.md`；不得修改 `artifact/`、`2_tools/`。
 
 ## 命名

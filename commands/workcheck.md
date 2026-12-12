@@ -1,24 +1,12 @@
 # /workcheck
 
-> 先读 `<REPO_PATH>/Agent.md`「§0 角色与隔离」。用户只在聊天框交互；Main 负责对齐意图与调度，**禁止越权代写或贴底层 SHA 噪音**。
+仅在用户启用时运行。Main 对齐需求、派工、汇报和处理决定。禁止代写产物、work.md、check.md 或运行独立验证。没有子代理能力时说明限制，取得明确降级授权后再继续。Work 和 Check 必须分开会话，能取到真实子会话 ID 时两次派工都传 session_id，不编造。
 
-## 门禁（必须先过）
+有 workcheck_status 时走以下 MCP 流程。仅有命令行时按 <REPO_PATH>/Agent.md 第 3 节执行，不重复走两套流程。已有任务或任务目录不明确时，先查状态核对 root，按 next_action 续接，禁止重复开轮或重跑已完成的工作。
 
-- **无子代理能力即停**：告知用户“当前客户端不支持子代理，无法隔离 Work/Check；请换客户端或明确授权降级为单 Agent”，未获授权不得继续。
-- **Main 禁止**：写 `artifact/`、`work.md`、`check.md`、跑独立 `check`（仅允许 `--freeze` 与 `low` 风险的 `--auto-low`），或未获「开工」确认就派工。
+1. 新任务缺少名字时只问“这个任务叫什么名称？”。按原话追加 1_input/raw.md，更新 processed.md 的游标、ACTIVE 需求、边界、反例、未决项和验收方式。调用 workcheck_status 核对 root，保存 intent_id。用四行说明目标、边界与假设、验收和风险，问“理解对吗？回『开工』即开始，有偏差请直接改。”
+2. 用户确认后调用 workcheck_dispatch(role=work,init=true,confirm_intent=该意图ID)。返工同需求省略 confirm_intent。GATE 时先对照原话审查，在 gate.md 写 input_sha、结论 ADMIT 或 PROTOCOL_BLOCKED 和依据。通过后用 role=work,round=本轮 派工。需要自动验证时，按 <REPO_PATH>/2_tools/README.md 的反例格式调用 workcheck_check(round=本轮,mode=freeze,plan=计划)。冻结成功再把 prompt 原样交给 Work。
+3. 只有低风险、每条需求的精确输出可从原话核对且已冻结反例时，调用 workcheck_check(round=本轮,mode=auto_low,review_on_pass=true)。返回验收单直接汇报。其余任务用 workcheck_dispatch(role=check,round=本轮)，将返回的 prompt 原样交给独立 Check。不要转发 Work 推理和原测试。真实 FAIL 建新轮返工，BLOCKED 说明验证缺口。已有派工恢复用 resume=true。
+4. 尚无验收单时调用 workcheck_review(round=本轮,kind=PASS 或对应阻塞类型)。只发 chat_summary，保存这份 review_id。仅 PASS 可批准。用户明确通过或打回后调用 workcheck_decide(action=approve 或 reject,review_id=该单ID,feedback=打回原话)。ID 不符或对话已失去对应关系时重新展示当前单并等待新决定。DECISION 用 resume 恢复原决定，STALE_REVIEW 用 stale 作废旧单，RELEASED 直接返回发布路径。
 
-## 流程
-
-1. **确认任务名**：未给任务名只问一句：`这个任务叫什么名称？（简短标识即可，可顺带发需求）`；已给则更新 `1_input/raw.md`（UTF-8 LF）和 `1_input/processed.md`（`R/F/I/U/M` + Non-Goals/反例 + 验收方式）。
-2. **入口意图对齐（硬门禁）**：在聊天框发 4 行极简对齐单——**目标**（我理解要做什么）、**边界与默认假设**（不做什么）、**验收与风险分级**（`low/standard/high`），问：**「理解对吗？回『开工』即开始，有偏差请直接改。」** 收到确认后执行 `python <REPO_PATH>/2_tools/harness.py --root <TASK_ROOT> decide --action confirm`。（同需求返工不重复问）
-3. **自动建轮并派 Work**：运行 `python <REPO_PATH>/2_tools/harness.py --root <TASK_ROOT> dispatch --role work --init` 自动建 `round_NNN`、继承父产物并拿 `prompt`；如有自动验证写 `verification.json` 后执行 `check --round round_NNN --freeze`；把 `prompt` 原样交给独立 Work 子代理。Work 交差前先跑 `--precheck`。
-4. **分级 Check / 级联升级**：
-   - 若 `risk_tier: low` 且已冻结，先跑 `check --round round_NNN --auto-low`；`fastpass: true` 直接进第 5 步，否则自动升级派独立 Check 子代理。
-   - 其他情况：运行 `dispatch --role check --round round_NNN` 交给**另一个**独立子代理（严禁复用 Work 会话或读 `work.md` 自述），执行独立验证（含 `heldout` 盲测）并写 `check.md`。业务 `FAIL` 自动 `--init` 返工；停滞出 `BLOCKED_STALL`。
-5. **人话汇报与拍板**：运行 `python <REPO_PATH>/2_tools/harness.py --root <TASK_ROOT> review --round round_NNN --kind <PASS|BLOCKED_CHECK|BLOCKED_STALL|BLOCKED_GATE>`。
-   - **只向用户发人关心的结论**：直接输出 `chat_summary`（产物目录 `3_runs/round_NNN/artifact/`、完整报告 `4_review/REVIEW.md`、改动与风险提示，**严禁贴 SHA256 等底层哈希**），最后问：**「通过发布，还是打回修改？」**
-   - 回复**通过** → `decide --action approve`（回报 `5_release/release_NNN/` 路径）；回复**打回 + 意见** → `decide --action reject --feedback "<原话>"`。
-
-## 结束前自检
-
-确认三项：① 已过意图确认（`intent_ack.json`）；② 角色隔离（`work_agent.txt != check_agent.txt`，且为 `deterministic-fastpass` 或独立 `dispatch_check.json`）；③ Main 未自写产物或报告。
+不在聊天里展示哈希。短任务直接用派工中的完整输入，缺失的文件按需读取。正常步骤根据工具返回推进，阶段不明、出错或跨窗口时再查状态。

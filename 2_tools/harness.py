@@ -125,6 +125,7 @@ def build_parser():
     sp = sub.add_parser("dispatch", help="generate Work/Check subagent handoff (supports --init for Work)")
     sp.add_argument("--round", required=False, help="target round (optional when --role work --init)")
     sp.add_argument("--role", required=True, choices=["work", "check"])
+    sp.add_argument("--session-id", help="host-supplied worker or reviewer session ID (stored as a digest)")
     sp.add_argument("--init", action="store_true", help="auto-scaffold next round, copy parent artifact & compute SHAs")
     sp.add_argument("--risk-tier", dest="risk_tier", default="auto", choices=["auto", *RISK_TIERS])
     sp.add_argument("--goal", default="", help="short round goal for auto-generated assignment.md")
@@ -136,6 +137,7 @@ def build_parser():
 
     sp = sub.add_parser("decide", help="confirm intent, record chat decision, or publish release")
     sp.add_argument("--action", choices=["confirm", "approve", "reject", "stale"])
+    sp.add_argument("--review-id", help="only act on the review shown in this conversation")
     sp.add_argument("--feedback", default="")
     return p
 

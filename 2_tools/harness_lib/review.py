@@ -6,28 +6,37 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 
 from .core import (
     CHECK_FINAL_KINDS,
     CHECK_VERDICTS,
-    FINAL_KINDS,
     PROTOCOL,
     REVIEW_KINDS,
     HarnessError,
+    _committed_releases,
     _external_candidate_files,
+    artifact_manifest,
+    check_assignment_admit,
+    check_round_intent,
+    clear_sha_cache,
     diff_round_line_stats,
+    ensure_decision_free,
     extract_failure_keys,
     extract_reject_feedback,
     extract_unresolved_u,
     final_review_id,
     gate_block_review_id,
+    is_intent_confirmed,
     locked,
     must,
     parse_evidence_index,
     parse_fields,
+    pending_claim,
     processed_requirements,
     read_agent,
     read_dispatch,
+    read_json,
     read_text,
     render_decision_md,
     round_dirs,
@@ -40,8 +49,17 @@ from .core import (
     write_json_atomic,
     make_identity,
 )
+from .probes import probe_evidence
 from .verify import latest_verify_summary
-from .workflow import _risk_tier
+from .workflow import _risk_tier, ensure_current_round, validate_checked_round
+
+
+def _review_method(rdir: Path) -> str:
+    if read_agent(rdir, "check_agent.txt") == "deterministic-fastpass":
+        return "低风险机器验证"
+    if read_dispatch(rdir, "check").get("session_sha"):
+        return "独立复核（宿主报告了不同会话）"
+    return "角色复核（仅核对派工记录）"
 
 
 def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> tuple[str, str]:
@@ -75,14 +93,26 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
     for e in ev_entries:
         ot = e.get("oracle_tier", "O3_INDEPENDENT")
         oracle_counts[ot] = oracle_counts.get(ot, 0) + 1
-    if machine and isinstance(machine.get("checks"), dict):
-        for cinfo in machine["checks"].values():
-            ot = cinfo.get("oracle_tier")
-            if ot:
-                oracle_counts[ot] = oracle_counts.get(ot, 0) + 1
     oracle_summary = ", ".join(f"{k}:{v}" for k, v in sorted(oracle_counts.items())) or "NONE"
 
     gaps = []
+    probe_failures = {}
+    probe_status = extra.get("probes")
+    if probe_status and not probe_status["ok"]:
+        reasons = {
+            "NEGATIVE_ACCEPTED": "检查也接受了错误样本，需修订判据",
+            "CANDIDATE_EQUALS_NEGATIVE": "真实候选与错误样本相同",
+            "EXPECTED_RESULT_MISMATCH": "真实候选未满足预期",
+            "CONTROL_ERROR": "对照执行异常，不能证明检查有效",
+        }
+        for name, result in probe_status.get("results", {}).items():
+            if result == "PASS":
+                continue
+            rid = name.split("-", 1)[1]
+            probe_failures[rid] = reasons.get(result, "反例验证未通过")
+            gaps.append(f"- {name} {probe_failures[rid]}（{result}）。")
+        if not probe_failures:
+            gaps.append("- 反例证据缺失或与本轮不一致，无法复核。")
     if kind == "BLOCKED_GATE":
         gaps.append("- Gate 未通过，本轮尚未进入 Work / Check。")
     else:
@@ -135,7 +165,17 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
         "",
     ]
     if kind == "PASS":
-        lines.append("- 已通过自动与独立检查：回复 **通过**（自动发布到 `5_release/`）或 **打回：具体修改意见**。")
+        method = _review_method(rdir) + "通过"
+        lines.append(f"- {method}。回复 **通过** 发布到 5_release/，或 **打回** 并附修改意见。")
+        results = extra["probes"]["results"]
+        controls = [k[8:] for k in results if k.startswith("control-")]
+        challenges = [k[7:] for k in results if k.startswith("review-")]
+        lines += ["", "## 反例验证", "", "以下检查均在独立副本上接受了当前候选，并拒绝了对应的错误样本。"]
+        if controls:
+            lines.append(f"- 冻结计划中的原测试覆盖 {', '.join(controls)}。")
+        if challenges:
+            lines.append(f"- 复核者另设的判据覆盖 {', '.join(challenges)}。")
+        lines.append(f"- 原始记录见 `3_runs/{rdir.name}/evidence/probe-receipt.json`。")
     elif kind == "BLOCKED_GATE":
         gate_text = read_text(rdir / "gate.md") if (rdir / "gate.md").is_file() else ""
         gate_missing = parse_fields(gate_text).get("未通过项", "见 gate.md 阻塞说明")
@@ -165,18 +205,21 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
         if kind == "BLOCKED_GATE":
             lines.append(f"| {rid} | {req_text} | 未验收（Gate 阻塞） | - |")
             continue
+        if rid in probe_failures or (probe_status and not probe_status["ok"] and not probe_failures):
+            detail = probe_failures.get(rid, "反例证据不完整")
+            lines.append(f"| {rid} | {req_text} | 未通过 | {detail} |")
+            continue
         revs = ev_by_req.get(rid, [])
         m_st = (machine.get("requirements") or {}).get(rid) if machine else None
         if revs:
             oracles = sorted({e.get("oracle_tier", "O3_INDEPENDENT") for e in revs})
             ev_desc = ", ".join(f"{e['id']}({e.get('origin_round', rdir.name)})" for e in revs)
-            r_res = "PASS" if all(e.get("outcome") == "passed" for e in revs) else check_verdict
+            r_res = "PASS" if all(e.get("outcome") == "passed" for e in revs) else "未通过"
             lines.append(f"| {rid} | {req_text} | {r_res} | {'/'.join(oracles)}: {ev_desc} |")
         elif m_st:
             lines.append(f"| {rid} | {req_text} | {m_st} | 机器验证 ({m_st}) |")
         else:
-            r_res = check_verdict if check_verdict != "NONE" else "UNVERIFIED"
-            lines.append(f"| {rid} | {req_text} | {r_res} | 人工/未登记 |")
+            lines.append(f"| {rid} | {req_text} | UNVERIFIED | 人工/未登记 |")
 
     lines += [
         "",
@@ -230,22 +273,46 @@ def review_body(kind: str, root: Path, rdir: Path, ident: dict, extra: dict) -> 
     return body, sha_text(body)
 
 
-def ensure_decision_free(root: Path) -> None:
-    decision_path = root / "4_review" / "decision.md"
-    if not decision_path.is_file():
-        return
-    dec = parse_fields(read_text(decision_path))
-    rid = dec.get("review_id", "NONE")
-    dv = dec.get("决策", dec.get("decision", "PENDING"))
-    if rid not in ("NONE", "") or dv != "PENDING":
-        raise HarnessError(70, "已有未归档的人工决定，禁止静默覆盖", {"review_id": rid, "decision": dv})
+def _pass_evidence(root: Path, rdir: Path, ident: dict) -> tuple[list[dict], dict | None, dict]:
+    """Review and approval must agree on the intent, candidate and evidence that passed."""
+    check_path = rdir / "check.md"
+    must(check_path.is_file(), 73, "缺少 check.md")
+    check = parse_fields(read_text(check_path))
+    must(check.get("结论") == "PASS", 74, "check.md 结论必须为 PASS")
+    admit = check_assignment_admit(root, rdir)
+    must(admit["ok"], 74, "本轮输入、派工或 Gate 校验失败", admit)
+    probes = validate_checked_round(rdir, ident, check)
+    evidence = verify_evidence_index(root, rdir)
+    must(evidence["ok"] and evidence["index_sha"] == ident["index_sha"], 74,
+         "证据索引或依赖已变更", {"errors": evidence["errors"]})
+    entries = evidence["entries"]
+    if (rdir / "verification.json").is_file() or any(e["id"].startswith("MV-") for e in entries):
+        must((rdir / "verification.lock.json").is_file(), 74, "机器证据缺少冻结计划")
+    machine = latest_verify_summary(root, rdir)
+    if machine is not None:
+        must(machine.get("verdict") == "PASS", 74, "机器验证未通过",
+             {"machine_verdict": machine.get("verdict"), "error": machine.get("error")})
+    active = {rid for rid, info in processed_requirements(read_text(rdir / "input.md")).items()
+              if info["status"] == "ACTIVE"}
+    failed = [e["id"] for e in entries if e.get("requirement_id") in active and e.get("outcome") != "passed"]
+    must(not failed, 74, "当前需求仍有未通过的证据", {"entries": failed})
+    covered = {e.get("requirement_id") for e in entries if e.get("outcome") == "passed"}
+    covered.update(rid for rid, status in (machine or {}).get("requirements", {}).items() if status == "PASS")
+    must(not active - covered, 74, "存在未获有效证据覆盖的 ACTIVE 需求", {"uncovered": sorted(active - covered)})
+    return entries, machine, probes
 
 
 def cmd_review(args) -> dict:
     root = Path(args.root).resolve()
+    with locked(root / "2_tools" / ".harness.lock"):
+        return _create_review(root, args)
+
+
+def _create_review(root: Path, args) -> dict:
     ensure_decision_free(root)
     rdir = root / "3_runs" / args.round
     must(rdir.is_dir(), 71, "Round 不存在")
+    ensure_current_round(root, rdir)
     ident = make_identity(root, rdir)
     kind = args.kind
     must(kind in REVIEW_KINDS, 72, "非法 review_kind", {"kind": kind})
@@ -283,57 +350,19 @@ def cmd_review(args) -> dict:
         verdict = check_fields.get("结论")
         must(verdict in CHECK_VERDICTS, 74, "check 结论非法，不构成正式 CHECK")
         if kind == "PASS":
-            must(verdict == "PASS", 74, "生成 PASS Review 要求 check.md 结论为 PASS", {"check_verdict": verdict})
-            work_dispatch = read_dispatch(rdir, "work")
-            must(bool(work_dispatch), 93, "PASS Review 需要合法的 dispatch_work.json")
-            must(work_agent != "NONE" and work_agent == work_dispatch.get("agent"), 93, "work_agent.txt 与 Work dispatch 不一致")
-            must((rdir / "work.md").is_file(), 93, "缺少 work.md")
-            work_fields = parse_fields(read_text(rdir / "work.md"))
-            must(work_fields.get("work_agent") == work_agent, 93, "work.md 的 work_agent 与 Work dispatch 不一致")
-            must(work_fields.get("artifact_sha") == ident["artifact_sha"], 74, "work.artifact_sha 与当前 artifact 不一致")
-
-            if _risk_tier(rdir) == "low" and check_agent == "deterministic-fastpass":
-                must((rdir / "verification.lock.json").is_file(), 74, "低风险确定性直通需要 verification.lock.json")
-                must(check_agent != work_agent, 78, "Work 与 Check 不能是同一身份")
-            else:
-                check_dispatch = read_dispatch(rdir, "check")
-                must(bool(check_dispatch), 93, "PASS Review 需要合法的 dispatch_check.json")
-                must(check_agent != "NONE" and check_agent == check_dispatch.get("agent"), 93, "check_agent.txt 与 Check dispatch 不一致")
-                must(check_agent != work_agent, 78, "Work 与 Check 必须是不同身份")
-
-            meta = ident["meta"]
-            if meta.get("assignment_sha") not in (None, "NONE"):
-                must(meta["assignment_sha"] == ident["assignment_sha"], 74, "assignment_sha 与 meta 冻结锚点不一致")
-            must(check_fields.get("artifact_sha") == ident["artifact_sha"], 74, "check.artifact_sha 缺失或与当前 artifact 不一致")
-            ev_check = verify_evidence_index(root, rdir)
-            must(ev_check["ok"], 74, "evidence/index.md 校验失败，拒绝生成 PASS Review", {"errors": ev_check["errors"]})
-            if (rdir / "verification.json").is_file():
-                must((rdir / "verification.lock.json").is_file(), 74, "存在 verification.json 但未冻结 verification.lock.json")
-            machine = latest_verify_summary(root, rdir)
-            extra["machine_verify"] = machine
-            if machine is not None:
-                must(machine.get("verdict") == "PASS", 74,
-                     "机器验证未通过，拒绝生成 PASS Review", {"machine_verdict": machine.get("verdict"), "error": machine.get("error")})
-
-            input_reqs = processed_requirements(read_text(rdir / "input.md")) if (rdir / "input.md").is_file() else {}
-            passed_ev_reqs = {
-                e.get("requirement_id")
-                for e in ev_check["entries"]
-                if e.get("requirement_id") and e.get("outcome") == "passed"
-            }
-            passed_machine_reqs = {
-                rid for rid, st in ((machine or {}).get("requirements") or {}).items() if st == "PASS"
-            }
-            uncovered = sorted(
-                rid for rid, rinfo in input_reqs.items()
-                if rinfo["status"] == "ACTIVE" and rid not in (passed_ev_reqs | passed_machine_reqs)
-            )
-            must(not uncovered, 74, "存在未获有效证据覆盖的 ACTIVE 需求，拒绝生成 PASS Review", {"uncovered": uncovered})
+            _, extra["machine_verify"], extra["probes"] = _pass_evidence(root, rdir, ident)
         else:
             extra["machine_verify"] = latest_verify_summary(root, rdir)
+            if kind == "BLOCKED_CHECK" and (extra["machine_verify"] or {}).get("verdict", "PASS") == "PASS":
+                try:
+                    extra["probes"] = probe_evidence(root, rdir, check_agent, ident["artifact_sha"], ident["index_sha"])
+                except (HarnessError, OSError, ValueError, AttributeError, KeyError, TypeError):
+                    extra["probes"] = {"ok": False}
         rid = final_review_id(kind, ident["candidate_id"], ident["check_sha"], ident["index_sha"])
         extra["review_id"] = rid
 
+    history = root / "4_review" / "history" / rid
+    must(not (history / "decision.claimed.md").exists(), 88, "该验收单已进入决定流程，请先查看 status")
     body, review_sha = review_body(kind, root, rdir, ident, extra)
     write_atomic(root / "4_review" / "REVIEW.md", body)
     write_atomic(root / "4_review" / "decision.md", render_decision_md(kind, rid, review_sha))
@@ -344,7 +373,7 @@ def cmd_review(args) -> dict:
         f"结论：{kind}（{rdir.name}｜{_risk_tier(rdir)} 风险）",
         f"产物目录：3_runs/{rdir.name}/artifact/",
         f"验收报告：4_review/REVIEW.md（改动 {tot['files_changed']} 文件 +{tot['added_lines']}/-{tot['deleted_lines']} 行｜风险：{risk_line}）",
-        "请确认：回复 **通过**（自动发布）或 **打回：具体修改意见**。",
+        "请回复 **通过** 发布，或 **打回** 并附修改意见。" if kind == "PASS" else "请补充说明或打回修改。",
     ])
     return {
         "review_id": rid,
@@ -378,8 +407,8 @@ def finalize_outcome(hist: Path, outcome: str, extra_lines=None) -> None:
 
 
 def reset_review_entry(root: Path) -> None:
-    write_atomic(root / "4_review" / "REVIEW.md", "# 验收\n\n（当前无候选）\n")
     write_atomic(root / "4_review" / "decision.md", render_decision_md("NONE", "NONE", "NONE"))
+    write_atomic(root / "4_review" / "REVIEW.md", "# 验收\n\n（当前无候选）\n")
 
 
 def _matches_review_round(cand: Path, kind: str, rid: str) -> bool:
@@ -392,71 +421,57 @@ def _matches_review_round(cand: Path, kind: str, rid: str) -> bool:
 
 
 def _find_round_for_review(root: Path, kind: str, rid: str, hint_round: str | None = None) -> Path:
-    rounds = round_dirs(root)
-    by_name = {r.name: r for r in rounds}
     if not hint_round:
         for rev_p in (root / "4_review" / "history" / rid / "REVIEW.md", root / "4_review" / "REVIEW.md"):
             if rev_p.is_file():
                 hint_round = parse_fields(read_text(rev_p)).get("candidate_round")
                 if hint_round:
                     break
-    if hint_round and hint_round in by_name:
-        if _matches_review_round(by_name[hint_round], kind, rid):
-            return by_name[hint_round]
-    for c in reversed(rounds):
-        if c.name == hint_round:
-            continue
+    if hint_round:
+        must(re.fullmatch(r"round_\d{3,}", hint_round), 84, "验收单轮次名称无效")
+        rdir = root / "3_runs" / hint_round
+        must((rdir / "meta.md").is_file() and _matches_review_round(rdir, kind, rid),
+             84, "验收单对应的轮次或候选已变更")
+        return rdir
+    for c in reversed(round_dirs(root)):
         if _matches_review_round(c, kind, rid):
             return c
     raise HarnessError(84, "无法从当前 Round 重算 review_id", {"review_id": rid})
 
 
 def _check_input_freshness(root: Path) -> None:
-    cursor = "000"
-    proc = parse_fields(read_text(root / "1_input" / "processed.md"))
-    m = re.search(r"(\d{3,})", proc.get("已处理至", "Input 000"))
-    if m:
-        cursor = m.group(1)
-    raw_max = max([int(n) for n in re.findall(r"^## Input (\d{3,})$", read_text(root / "1_input" / "raw.md"), re.M)] or [0])
-    must(int(cursor) == raw_max, 88, "存在未处理新输入，拒绝发布", {"cursor": cursor, "raw_max": raw_max})
+    confirmed, info = is_intent_confirmed(root)
+    must(confirmed, 88, "输入已变更或未确认，拒绝发布", info)
+
+
+def _finish_release(root: Path, hist: Path, release: Path, review_sha: str, decision_sha: str) -> dict:
+    rel = release.relative_to(root).as_posix()
+    finalize_outcome(hist, "APPROVED", [
+        f"release：{rel}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}",
+    ])
+    reset_review_entry(root)
+    return {"consumed": True, "outcome": "APPROVED", "release": rel, "vsa": f"{rel}/vsa.json"}
 
 
 def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: str, decision_sha: str, rdir: Path) -> dict:
-    _check_input_freshness(root)
-    ident = make_identity(root, rdir)
-    check = parse_fields(read_text(rdir / "check.md"))
-    must(check.get("结论") == "PASS", 87, "check 不是 PASS")
-
     rel_dir = root / "5_release"
     rel_dir.mkdir(exist_ok=True)
-    for existing in sorted(rel_dir.glob("release_*")):
-        if existing.is_dir() and (existing / "meta.md").is_file():
-            if parse_fields(read_text(existing / "meta.md")).get("review_id") == rid:
-                rel_name = existing.name
-                finalize_outcome(hist, "APPROVED", [f"release：5_release/{rel_name}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}"])
-                reset_review_entry(root)
-                return {"consumed": True, "outcome": "APPROVED", "release": f"5_release/{rel_name}", "vsa": f"5_release/{rel_name}/vsa.json"}
+    existing = _committed_releases(root)
+    previous = existing[-1].name if existing else "NONE"
+    number = int(previous.split("_")[1]) + 1 if existing else 1
+    target = rel_dir / f"release_{number:03d}"
+    with tempfile.TemporaryDirectory(dir=rel_dir, prefix=".staging-") as staging:
+        tmp = Path(staging) / target.name
+        _stage_release(root, rdir, tmp, previous, rid, review_sha, decision_sha)
+        os.replace(tmp, target)
+    return _finish_release(root, hist, target, review_sha, decision_sha)
 
-    existing_releases = sorted(
-        (p for p in rel_dir.iterdir() if p.is_dir() and re.fullmatch(r"release_\d{3,}", p.name)),
-        key=lambda p: int(p.name.split("_")[1]),
-    )
-    prev_release = existing_releases[-1].name if existing_releases else "NONE"
-    nums = [int(p.name.split("_")[1]) for p in existing_releases]
-    rel_name = f"release_{(max(nums) + 1) if nums else 1:03d}"
-    tmp = rel_dir / (rel_name + ".tmp")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    (tmp / "artifact").mkdir(parents=True)
-    if (rdir / "artifact").is_dir():
-        ignore_fn = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache")
-        for item in (rdir / "artifact").iterdir():
-            if item.name in ("__pycache__", ".pytest_cache", ".ruff_cache") or item.name.endswith((".pyc", ".pyo")):
-                continue
-            if item.is_dir():
-                shutil.copytree(item, tmp / "artifact" / item.name, ignore=ignore_fn)
-            else:
-                shutil.copy2(item, tmp / "artifact" / item.name)
+
+def _stage_release(root: Path, rdir: Path, tmp: Path, prev_release: str,
+                   rid: str, review_sha: str, decision_sha: str) -> None:
+    rel_name = tmp.name
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache")
+    shutil.copytree(rdir / "artifact", tmp / "artifact", ignore=ignore, symlinks=True)
 
     ext_files = _external_candidate_files(root, rdir)
     if ext_files:
@@ -467,9 +482,17 @@ def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: st
                 dst = tmp / "external" / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-                ext_manifest[rel] = {"sha256": sha_file(src), "size": src.stat().st_size}
+                ext_manifest[rel] = {"sha256": sha_file(dst), "size": dst.stat().st_size}
         write_json_atomic(tmp / "external_manifest.json", ext_manifest)
 
+    # Recompute after copying, including external files. No check commands run here.
+    clear_sha_cache()
+    ident = make_identity(root, rdir)
+    must(final_review_id("PASS", ident["candidate_id"], ident["check_sha"], ident["index_sha"]) == rid,
+         84, "发布过程中候选或证据发生变化")
+    snapshot_sha, _ = artifact_manifest(tmp / "artifact", ident["mode_sensitive"], tmp / "external", ext_files)
+    must(snapshot_sha == ident["artifact_sha"], 87, "发布副本与验收候选不一致")
+    ev_entries, machine, probes = _pass_evidence(root, rdir, ident)
     released_at = utc_now()
     input_revision = ident["meta"].get("input_revision", "NONE")
     meta_lines = [
@@ -489,8 +512,6 @@ def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: st
     ]
     write_atomic(tmp / "meta.md", "# Release\n\n" + "\n".join(meta_lines) + "\n")
 
-    ev_entries = parse_evidence_index(rdir / "evidence" / "index.md")
-    machine = latest_verify_summary(root, rdir)
     tier_set = {e.get("oracle_tier", "O3_INDEPENDENT") for e in ev_entries if e.get("oracle_tier")}
     req_set = {e["requirement_id"] for e in ev_entries if e.get("requirement_id") and e.get("outcome") == "passed"}
     if machine:
@@ -520,56 +541,103 @@ def _execute_release_from_claim(root: Path, hist: Path, rid: str, review_sha: st
         "review_sha": review_sha,
         "work_agent": read_agent(rdir, "work_agent.txt"),
         "check_agent": read_agent(rdir, "check_agent.txt"),
+        "review_method": _review_method(rdir),
+        "counterexamples": probes["results"],
+        "probe_receipt_sha": sha_file(rdir / "evidence/probe-receipt.json"),
         "oracle_tiers": sorted(tier_set),
         "requirements_covered": sorted(req_set),
         "released_at": released_at,
     }
     write_json_atomic(tmp / "vsa.json", vsa)
 
-    _check_input_freshness(root)
-    os.replace(tmp, rel_dir / rel_name)
-    finalize_outcome(
-        hist,
-        "APPROVED",
-        [f"release：5_release/{rel_name}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}"],
-    )
+    confirmed, info = check_round_intent(root, ident["meta"], ident["input_sha"])
+    must(confirmed, 88, "发布过程中原始输入或需求发生变化", info)
+
+
+def _finish_reject(root: Path, hist: Path, rid: str, review_sha: str, decision_sha: str) -> dict:
+    raw_path = root / "1_input" / "raw.md"
+    data = read_text(raw_path)
+    marker = f"来源：decision:{rid}"
+    prior = re.search(rf"^## Input (\d{{3,}})\n\n{re.escape(marker)}$", data, re.M)
+    if prior:
+        input_id = prior.group(1)
+    else:
+        nums = [int(n) for n in re.findall(r"^## Input (\d{3,})$", data, re.M)]
+        input_id = f"{max(nums, default=0) + 1:03d}"
+        feedback = extract_reject_feedback(read_text(hist / "decision.claimed.md")) or "（无补充说明）"
+        quoted = "\n".join(f"> {line}" if line else ">" for line in feedback.splitlines())
+        write_atomic(raw_path, data + f"\n\n## Input {input_id}\n\n{marker}\n\n{quoted}\n")
+    finalize_outcome(hist, "REJECTED", [
+        f"feedback_input：Input {input_id}", f"decision_sha：{decision_sha}", f"review_sha：{review_sha}",
+    ])
     reset_review_entry(root)
-    return {"consumed": True, "outcome": "APPROVED", "release": f"5_release/{rel_name}", "vsa": f"5_release/{rel_name}/vsa.json"}
+    return {"consumed": True, "outcome": "REJECTED", "new_input": f"Input {input_id}"}
+
+
+def _require_review_id(expected: str | None, current: str) -> None:
+    if expected is not None:
+        must(re.fullmatch(r"[0-9a-f]{64}", expected) and expected == current,
+             82, "当前验收单与本次回复对应的验收单不一致，请重新查看 status")
+
+
+def _resume_claim(root: Path, action: str | None, expected: str | None = None) -> dict:
+    hist = pending_claim(root)
+    must(hist is not None, 80, "缺少待处理的决定")
+    rid = hist.name
+    _require_review_id(expected, rid)
+    claimed, rev_copy = hist / "decision.claimed.md", hist / "REVIEW.md"
+    must(claimed.is_file() and rev_copy.is_file(), 80, "决定归档尚不完整")
+    dec = parse_fields(read_text(claimed))
+    review_sha, dec_sha = sha_file(rev_copy), sha_file(claimed)
+    must(dec.get("review_sha") == review_sha and dec.get("review_id") == rid, 82, "归档决定与验收单不一致")
+    if (hist / "outcome.md").is_file():
+        outcome = parse_fields(read_text(hist / "outcome.md"))
+        reset_review_entry(root)
+        return {"consumed": True, **outcome}
+    decision = dec.get("决策", dec.get("decision"))
+    if decision == "REJECT":
+        must(action in (None, "reject"), 85, "打回流程尚未收尾，请运行 decide 恢复")
+        return _finish_reject(root, hist, rid, review_sha, dec_sha)
+    must(decision == "APPROVE" and dec.get("review_kind") == "PASS", 86, "归档决定不允许发布")
+    # A crash after the atomic rename needs only bookkeeping, even if new input has arrived.
+    for release in reversed(_committed_releases(root)):
+        if not (release / "meta.md").is_file():
+            continue
+        meta = parse_fields(read_text(release / "meta.md"))
+        if meta.get("review_id") == rid:
+            must(meta.get("decision_sha") == dec_sha and meta.get("review_sha") == review_sha
+                 and (release / "artifact").is_dir() and (release / "vsa.json").is_file()
+                 and read_json(release / "vsa.json").get("review_id") == rid, 88, "已发布的版本凭证不完整")
+            return _finish_release(root, hist, release, review_sha, dec_sha)
+    if action == "stale":
+        finalize_outcome(hist, "STALE", [f"decision_sha：{dec_sha}"])
+        reset_review_entry(root)
+        return {"consumed": True, "outcome": "STALE"}
+    must(action in (None, "approve"), 85, "存在中断的审批，请先运行 decide 或显式作废")
+    hint = parse_fields(read_text(rev_copy)).get("candidate_round")
+    rdir = _find_round_for_review(root, "PASS", rid, hint)
+    return _execute_release_from_claim(root, hist, rid, review_sha, dec_sha, rdir)
 
 
 def cmd_decide(args) -> dict:
     root = Path(args.root).resolve()
     action = getattr(args, "action", None)
+    expected = getattr(args, "review_id", None)
     if action == "confirm":
+        must(expected is None, 80, "意图确认不接受 review_id")
         with locked(root / "2_tools" / ".harness.lock"):
             rec = write_intent_ack(root, note=getattr(args, "feedback", ""))
             return {"ok": True, "confirmed": True, "intent_ack": rec}
 
     with locked(root / "2_tools" / ".harness.lock"):
-        hist_root = root / "4_review" / "history"
-        if hist_root.is_dir():
-            for hist in sorted(hist_root.iterdir()):
-                if not hist.is_dir() or (hist / "outcome.md").is_file():
-                    continue
-                claimed = hist / "decision.claimed.md"
-                rev_copy = hist / "REVIEW.md"
-                if not claimed.is_file() or not rev_copy.is_file():
-                    continue
-                dec = parse_fields(read_text(claimed))
-                if dec.get("决策", dec.get("decision", "PENDING")) == "APPROVE":
-                    rid = dec.get("review_id", hist.name)
-                    review_sha = sha_file(rev_copy)
-                    must(dec.get("review_sha") == review_sha, 82, "已 claim 的 review_sha 与正文不一致")
-                    must(dec.get("review_kind") == "PASS", 86, "只有 PASS Review 可以 APPROVE")
-                    hint_round = parse_fields(read_text(rev_copy)).get("candidate_round")
-                    rdir = _find_round_for_review(root, "PASS", rid, hint_round=hint_round)
-                    return _execute_release_from_claim(root, hist, rid, review_sha, sha_file(claimed), rdir)
-
         decision_path = root / "4_review" / "decision.md"
-        must(decision_path.is_file(), 80, "decision.md 不存在")
+        if not decision_path.is_file():
+            return _resume_claim(root, action, expected)
         dec_text = read_text(decision_path)
         dec = parse_fields(dec_text)
         rid = dec.get("review_id", "NONE")
+        _require_review_id(expected, rid)
+        must(rid in ("NONE", "") or re.fullmatch(r"[0-9a-f]{64}", rid), 80, "review_id 格式错误")
 
         if action == "stale":
             target_rid = rid if rid not in ("NONE", "") else "stale_" + utc_now().replace(":", "-")
@@ -582,7 +650,6 @@ def cmd_decide(args) -> dict:
             must(rid not in ("NONE", ""), 80, "当前没有待决定的 Review")
             fb = (getattr(args, "feedback", None) or "").strip() or "无。"
             dec_text = render_decision_md(dec.get("review_kind", "NONE"), rid, dec.get("review_sha", "NONE"), action.upper(), fb)
-            write_atomic(decision_path, dec_text)
             dec = parse_fields(dec_text)
 
         dv = dec.get("决策", dec.get("decision", "PENDING"))
@@ -597,29 +664,18 @@ def cmd_decide(args) -> dict:
         must(dec.get("review_sha") == review_sha, 82, "review_sha 与正文不一致")
         kind = dec.get("review_kind")
         must(kind in REVIEW_KINDS, 83, "非法 review_kind")
-        hint_round = parse_fields(rev_body).get("candidate_round")
-        rdir = _find_round_for_review(root, kind, rid, hint_round=hint_round)
+        fields = parse_fields(rev_body)
+        must(fields.get("review_id") == rid and fields.get("review_kind") == kind, 82, "验收单与决定不一致")
 
         if dv == "REJECT":
-            feedback = extract_reject_feedback(dec_text)
-            quoted = "\n".join(f"> {line}" if line else ">" for line in (feedback or "（无补充说明）").splitlines())
-            raw_path = root / "1_input" / "raw.md"
-            data = read_text(raw_path)
-            nums = [int(n) for n in re.findall(r"^## Input (\d{3,})$", data, re.M)]
-            nxt = (max(nums) + 1) if nums else 1
-            addition = f"\n## Input {nxt:03d}\n\n来源：decision:{rid}\n\n{quoted}\n"
+            write_atomic(decision_path, dec_text)
             hist, dec_sha = claim_review(root, rid)
-            write_atomic(raw_path, data.rstrip("\n") + "\n" + addition)
-            finalize_outcome(
-                hist,
-                "REJECTED",
-                [f"feedback_input：Input {nxt:03d}", f"decision_sha：{dec_sha}", f"review_sha：{review_sha}"],
-            )
-            reset_review_entry(root)
-            return {"consumed": True, "outcome": "REJECTED", "new_input": f"Input {nxt:03d}"}
+            return _finish_reject(root, hist, rid, review_sha, dec_sha)
 
         must(dv == "APPROVE", 85, "未知 decision", {"decision": dv})
         must(kind == "PASS", 86, "只有 PASS Review 可以 APPROVE")
-        _check_input_freshness(root)
+        rdir = _find_round_for_review(root, kind, rid, hint_round=fields.get("candidate_round"))
+        _pass_evidence(root, rdir, make_identity(root, rdir))
+        write_atomic(decision_path, dec_text)
         hist, dec_sha = claim_review(root, rid)
         return _execute_release_from_claim(root, hist, rid, review_sha, dec_sha, rdir)

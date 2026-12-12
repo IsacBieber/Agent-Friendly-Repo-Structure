@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import uuid
 
 PROTOCOL = "2.2.2"
@@ -39,8 +40,8 @@ _SENSITIVE_PATH_TOKENS = (
     ".github/workflows", "package.json", "pyproject.toml", "cargo.toml", "requirements",
 )
 
-# Process-local stat cache: (resolved_path_str, mtime_ns, size) -> sha256 hex
-_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+# Each runner owns its cache. A probe must never clear or populate another runner's cache.
+_HASHES = threading.local()
 
 
 class HarnessError(Exception):
@@ -61,8 +62,8 @@ def utc_now() -> str:
 
 
 def clear_sha_cache() -> None:
-    """Clear process-local file hash cache (must run before TOCTOU end verification)."""
-    _SHA_CACHE.clear()
+    """Reset this thread's hashes between requests and before end-of-run verification."""
+    _HASHES.cache = {}
 
 
 def sha_bytes(data: bytes) -> str:
@@ -74,11 +75,13 @@ def sha_text(text: str) -> str:
 
 
 def sha_file(path: Path) -> str:
-    """Streaming 1MB-chunked SHA-256 with process-local (path, mtime_ns, size) cache."""
+    """Streaming 1MB-chunked SHA-256 with per-thread (path, mtime_ns, size) cache."""
     resolved = path.resolve()
     st = resolved.stat()
     key = (str(resolved), st.st_mtime_ns, st.st_size)
-    cached = _SHA_CACHE.get(key)
+    if not hasattr(_HASHES, "cache"):
+        clear_sha_cache()
+    cached = _HASHES.cache.get(key)
     if cached is not None:
         return cached
     h = hashlib.sha256()
@@ -89,7 +92,7 @@ def sha_file(path: Path) -> str:
                 break
             h.update(chunk)
     digest = h.hexdigest()
-    _SHA_CACHE[key] = digest
+    _HASHES.cache[key] = digest
     return digest
 
 
@@ -97,9 +100,10 @@ def verifier_fingerprint() -> str:
     """Deterministic digest covering harness.py and all modules inside harness_lib/."""
     tools_dir = Path(__file__).resolve().parent.parent
     files = []
-    entry = tools_dir / "harness.py"
-    if entry.is_file():
-        files.append(("harness.py", entry))
+    for name in ("harness.py", "workcheck_mcp.py"):
+        entry = tools_dir / name
+        if entry.is_file():
+            files.append((name, entry))
     lib_dir = tools_dir / "harness_lib"
     if lib_dir.is_dir():
         for py in sorted(lib_dir.glob("*.py")):
@@ -156,7 +160,10 @@ def locked(lock_path: Path):
                 stream.write(b"\x00")
                 stream.flush()
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError as exc:
+                raise HarnessError(70, "工作区锁暂不可用，请查看 status 后重试") from exc
             try:
                 yield
             finally:
@@ -261,6 +268,37 @@ def render_decision_md(
     ])
 
 
+def pending_claim(root: Path) -> Path | None:
+    review = root / "4_review"
+    if (review / "decision.md").exists() or not (review / "REVIEW.md").is_file():
+        return None
+    rid = parse_fields(read_text(review / "REVIEW.md")).get("review_id", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", rid):
+        return None
+    hist = review / "history" / rid
+    return hist if (hist / "decision.claimed.md").is_file() else None
+
+
+def ensure_decision_free(root: Path) -> None:
+    decision_path = root / "4_review" / "decision.md"
+    if not decision_path.is_file():
+        must(pending_claim(root) is None, 70, "上一份人工决定仍在处理，请先运行 decide 恢复")
+        return
+    dec = parse_fields(read_text(decision_path))
+    rid = dec.get("review_id", "NONE")
+    dv = dec.get("决策", dec.get("decision", "PENDING"))
+    if rid not in ("NONE", "") or dv != "PENDING":
+        raise HarnessError(70, "已有未归档的人工决定，禁止静默覆盖", {"review_id": rid, "decision": dv})
+
+
+def _committed_releases(root: Path) -> list[Path]:
+    base = root / "5_release"
+    return sorted(
+        (p for p in base.glob("release_*") if re.fullmatch(r"release_\d{3,}", p.name) and p.is_dir()),
+        key=lambda p: int(p.name.split("_")[1]),
+    )
+
+
 def read_agent(rdir: Path, name: str) -> str:
     path = rdir / "evidence" / name
     return read_text(path).strip() if path.is_file() else "NONE"
@@ -280,7 +318,8 @@ def read_dispatch(rdir: Path, role: str) -> dict:
     if not path.is_file():
         return {}
     try:
-        return json.loads(read_text(path))
+        data = read_json(path)
+        return data if isinstance(data, dict) else {}
     except json.JSONDecodeError:
         return {}
 
@@ -289,7 +328,10 @@ def round_dirs(root: Path) -> list[Path]:
     base = root / "3_runs"
     if not base.is_dir():
         return []
-    return sorted([p for p in base.iterdir() if p.is_dir() and re.fullmatch(r"round_\d{3,}", p.name)])
+    return sorted(
+        (p for p in base.iterdir() if re.fullmatch(r"round_\d{3,}", p.name) and p.is_dir()),
+        key=lambda p: int(p.name[6:]),
+    )
 
 
 def raw_inputs(raw_path: Path):
@@ -299,13 +341,15 @@ def raw_inputs(raw_path: Path):
         data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise HarnessError(21, "raw.md 不是合法 UTF-8", {"error": str(exc)})
-    heads = list(re.finditer(rb"^## Input ([0-9]{3,})\n", data, re.M))
+    heads = list(re.finditer(rb"^## Input ([0-9]{3,})(?:\n|\Z)", data, re.M))
     sections = []
     for i, m in enumerate(heads):
         num = m.group(1).decode("ascii")
         start = m.start()
         end = heads[i + 1].start() if i + 1 < len(heads) else len(data)
         sections.append((num, start, end))
+    numbers = [int(n) for n, _, _ in sections]
+    must(numbers == sorted(set(numbers)), 22, "raw.md Input 编号重复或乱序", {"inputs": numbers})
     return data, sections
 
 
@@ -313,9 +357,6 @@ def raw_prefix(root: Path, cursor: str) -> dict:
     raw_path = root / "1_input" / "raw.md"
     data, sections = raw_inputs(raw_path)
     nums = [s[0] for s in sections]
-    num_ints = [int(n) for n in nums]
-    must(num_ints == sorted(num_ints) and len(num_ints) == len(set(num_ints)),
-         22, "raw.md Input 编号重复或乱序", {"inputs": nums})
     cur = "000" if cursor in ("000", "Input 000") else cursor.replace("Input ", "")
     must(cur == "000" or cur in nums, 23, "游标 Input 不存在于 raw.md", {"cursor": cursor, "inputs": nums})
     if cur == "000":
@@ -459,11 +500,9 @@ def diff_round_line_stats(rdir: Path, parent_dir: Path | None) -> dict:
                 ok_p, prev_lines = _read_text_lines_safe(prev_p) if prev_p else (True, [])
                 is_txt = ok_c and ok_p
                 if is_txt:
-                    udiff = difflib.unified_diff(prev_lines, cur_lines, n=0)
-                    add_n = sum(1 for ln in udiff if ln.startswith("+") and not ln.startswith("+++"))
-                    # Re-iterate since generator was exhausted; compute both in one pass
-                    udiff2 = difflib.unified_diff(prev_lines, cur_lines, n=0)
-                    del_n = sum(1 for ln in udiff2 if ln.startswith("-") and not ln.startswith("---"))
+                    matcher = difflib.SequenceMatcher(None, prev_lines, cur_lines)
+                    unchanged = sum(block.size for block in matcher.get_matching_blocks())
+                    add_n, del_n = len(cur_lines) - unchanged, len(prev_lines) - unchanged
                 else:
                     add_n, del_n = 0, 0
             tot_add += add_n
@@ -493,11 +532,8 @@ def make_identity(root: Path, rdir: Path) -> dict:
     mode_sensitive = str(meta.get("mode_sensitive", "")).strip().lower() in ("true", "yes", "1")
     input_sha = sha_file(rdir / "input.md") if (rdir / "input.md").is_file() else "NONE"
     assignment_sha = sha_file(rdir / "assignment.md") if (rdir / "assignment.md").is_file() else "NONE"
-    gate_sha = meta.get("gate_sha", "NONE")
-    if gate_sha and gate_sha != "NONE" and (rdir / "gate.md").is_file():
-        actual = sha_file(rdir / "gate.md")
-        if meta.get("gate_ref") not in (None, "NONE") and not meta.get("gate_ref", "").startswith("reused"):
-            gate_sha = actual
+    gate_path = rdir / "gate.md"
+    gate_sha = sha_file(gate_path) if gate_path.is_file() else meta.get("gate_sha", "NONE")
     ext_files = _external_candidate_files(root, rdir)
     artifact_sha, _ = (
         artifact_manifest(rdir / "artifact", mode_sensitive=mode_sensitive, root=root, external_files=ext_files)
@@ -506,7 +542,17 @@ def make_identity(root: Path, rdir: Path) -> dict:
     )
     check_sha = sha_file(rdir / "check.md") if (rdir / "check.md").is_file() else "NONE"
     index_sha = sha_file(rdir / "evidence" / "index.md") if (rdir / "evidence" / "index.md").is_file() else "NONE"
-    candidate = sha_text("|".join([PROTOCOL, rdir.name, input_sha, assignment_sha, gate_sha, artifact_sha]))
+    parts = [PROTOCOL, rdir.name, input_sha, assignment_sha, gate_sha, artifact_sha]
+    # Keep historical IDs stable for rounds predating host session binding.
+    work = read_dispatch(rdir, "work")
+    if "session_sha" in work:
+        for role in ("work", "check"):
+            dispatch_file = rdir / "evidence" / f"dispatch_{role}.json"
+            parts.append(sha_file(dispatch_file) if dispatch_file.is_file() else "NONE")
+    proof = rdir / "evidence/probe-receipt.json"
+    if proof.is_file():
+        parts.append(sha_file(proof))
+    candidate = sha_text("|".join(parts))
     return {
         "protocol_version": PROTOCOL,
         "round_id": rdir.name,
@@ -617,46 +663,52 @@ def read_intent_ack(root: Path) -> dict:
 
 def is_intent_confirmed(root: Path, target_sha: str | None = None) -> tuple[bool, dict]:
     proc_path = root / "1_input" / "processed.md"
-    if target_sha is None:
-        if not proc_path.is_file():
-            return False, {"reason": "processed.md missing"}
-        target_sha = sha_file(proc_path)
+    if not proc_path.is_file():
+        return False, {"reason": "processed.md missing"}
+    current_sha = sha_file(proc_path)
+    if target_sha is not None and target_sha != current_sha:
+        return False, {"reason": "processed.md 与本轮输入不一致"}
     ack = read_intent_ack(root)
-    if not ack:
-        return False, {"reason": "intent_ack.json missing", "expected_sha": target_sha}
-    ok = ack.get("processed_sha") == target_sha
-    return ok, {"ack": ack, "expected_sha": target_sha}
+    if ack.get("processed_sha") != current_sha:
+        return False, {"reason": "缺少当前 processed.md 的意图确认", "expected_sha": current_sha}
+    raw_path = root / "1_input" / "raw.md"
+    if not raw_path.is_file() or ack.get("raw_prefix_sha") != sha_file(raw_path):
+        return False, {"reason": "确认后原始输入已变更或缺失"}
+    return True, {"ack": ack, "expected_sha": current_sha}
 
 
-def write_intent_ack(root: Path, note: str = "") -> dict:
+def intent_id(raw_sha: str, processed_sha: str) -> str:
+    return sha_text(f"{raw_sha}:{processed_sha}")
+
+
+def write_intent_ack(root: Path, note: str = "", *, expected: str | None = None) -> dict:
     proc_path = root / "1_input" / "processed.md"
     must(proc_path.is_file(), 24, "缺少 1_input/processed.md，无法确认意图")
-    proc_text = read_text(proc_path)
+    proc_text = proc_path.read_bytes().decode("utf-8")
     fields = parse_fields(proc_text)
     cur = fields.get("已处理至", "Input 000")
     m = re.search(r"(\d{3,})", cur)
     cursor = m.group(1) if m else "000"
     raw_path = root / "1_input" / "raw.md"
-    raw_prefix_sha = "NONE"
-    if raw_path.is_file():
-        _, sections = raw_inputs(raw_path)
-        nums = [s[0] for s in sections]
-        raw_max = nums[-1] if nums else "000"
-        must(raw_max == "000" or int(raw_max) == int(cursor), 25,
-             f"存在未整理的新输入 Input {raw_max}（当前已处理至 Input {cursor}），请先更新 processed.md 再确认意图")
-        raw_prefix_sha = raw_prefix(root, cursor)["sha256"]
-
-    proc_sha = sha_file(proc_path)
+    must(raw_path.is_file(), 25, "缺少 1_input/raw.md，无法确认意图")
+    raw, sections = raw_inputs(raw_path)
+    must(bool(sections), 25, "原始输入缺少 ## Input NNN 标题")
+    raw_max = sections[-1][0]
+    must(cursor == raw_max, 25,
+         f"原始输入为 Input {raw_max}，当前已处理至 Input {cursor}，请先更新 processed.md")
     suggested_tier, risk_reasons = suggest_risk_tier(proc_text)
     record = {
-        "processed_sha": proc_sha,
+        "processed_sha": sha_text(proc_text),
         "cursor": f"Input {cursor}",
-        "raw_prefix_sha": raw_prefix_sha,
+        "raw_prefix_sha": sha_bytes(raw),
         "suggested_risk_tier": suggested_tier,
         "risk_reasons": risk_reasons,
         "note": (note or "").strip() or "confirmed",
         "confirmed_at": utc_now(),
     }
+    if expected is not None:
+        must(intent_id(record["raw_prefix_sha"], record["processed_sha"]) == expected,
+             95, "用户看到的意图已改变，请重新核对当前需求")
     write_json_atomic(intent_ack_path(root), record)
     return record
 
@@ -739,7 +791,8 @@ def verify_evidence_index(root: Path, rdir: Path) -> dict:
     errors = []
     input_text = read_text(rdir / "input.md") if (rdir / "input.md").is_file() else ""
     req_kinds = _requirement_kinds(rdir, input_text) if input_text else {}
-    clean_input_lines = strip_html_comments(input_text).splitlines() if input_text else []
+    requirements = processed_requirements(input_text)
+    checked_files = {}
     for f in entries:
         eid = f["id"]
         deps = f["dependencies"]
@@ -761,20 +814,18 @@ def verify_evidence_index(root: Path, rdir: Path) -> dict:
             elif sha_file(p) != f.get("output_sha256"):
                 errors.append(f"{eid}: 输出哈希不符")
         for dep, expected in deps.items():
-            p = root / dep
-            if not p.is_file():
+            if dep not in checked_files:
+                p = root / dep
+                checked_files[dep] = sha_file(p) if p.is_file() else None
+            if checked_files[dep] is None:
                 errors.append(f"{eid}: 依赖缺失 {dep}")
-            elif sha_file(p) != expected:
+            elif checked_files[dep] != expected:
                 errors.append(f"{eid}: 依赖变化 {dep}")
-        if rid and clean_input_lines:
-            req_line = ""
-            for line in clean_input_lines:
-                if f"[{rid}]" in line:
-                    req_line = line.strip()
-                    break
+        if rid:
+            req_line = requirements.get(rid, {}).get("line")
             if not req_line:
                 errors.append(f"{eid}: 要求 {rid} 不存在于 input.md")
-            elif f.get("requirement_sha") and sha_text(req_line) != f["requirement_sha"]:
+            elif sha_text(req_line) != f.get("requirement_sha"):
                 errors.append(f"{eid}: 要求文本已变化")
         key = evidence_key(
             rid,
@@ -798,44 +849,25 @@ def verify_evidence_index(root: Path, rdir: Path) -> dict:
     }
 
 
-def lookup_ancestor_evidence(root: Path, rdir: Path, key: str) -> dict:
-    meta = parse_fields(read_text(rdir / "meta.md")) if (rdir / "meta.md").is_file() else {}
-    cur_name = meta.get("parent_round", "NONE")
-    visited = set()
-    while cur_name not in ("NONE", "") and cur_name not in visited:
-        visited.add(cur_name)
-        anc_dir = root / "3_runs" / cur_name
-        if not anc_dir.is_dir():
-            break
-        c_path = anc_dir / "check.md"
-        anc_meta = parse_fields(read_text(anc_dir / "meta.md")) if (anc_dir / "meta.md").is_file() else {}
-        verdict = parse_fields(read_text(c_path)).get("结论") if c_path.is_file() else None
-        if verdict in ("PASS", "FAIL") and (anc_dir / "evidence" / "index.md").is_file():
-            for f in parse_evidence_index(anc_dir / "evidence" / "index.md"):
-                if f.get("evidence_key") != key or f.get("outcome") != "passed":
-                    continue
-                if str(f.get("fresh", "")).strip().lower() in TRUTH_STRINGS:
-                    continue
-                out_p = root / f.get("output", "")
-                if not out_p.is_file() or sha_file(out_p) != f.get("output_sha256"):
-                    continue
-                deps = f.get("dependencies") or {}
-                if not deps:
-                    continue
-                deps_ok = all((root / dp).is_file() and sha_file(root / dp) == dsha for dp, dsha in deps.items())
-                if not deps_ok:
-                    continue
-                return {
-                    "reused": True,
-                    "origin_round": cur_name,
-                    "origin_id": f["id"],
-                    "origin_output": f.get("output"),
-                    "output_sha256": f.get("output_sha256"),
-                    "oracle_tier": f.get("oracle_tier", "O3_INDEPENDENT"),
-                    "evidence_key": key,
-                }
-        cur_name = anc_meta.get("parent_round", "NONE")
-    return {"reused": False, "reason": "祖先轮次未命中可验证的 evidence_key"}
+def check_round_intent(root: Path, meta: dict, input_sha: str) -> tuple[bool, dict]:
+    confirmed, info = is_intent_confirmed(root, input_sha)
+    if confirmed and meta.get("raw_prefix_sha", info["ack"]["raw_prefix_sha"]) != info["ack"]["raw_prefix_sha"]:
+        return False, {"reason": "本轮原始输入与当前确认不一致，请按最新输入新建轮次"}
+    return confirmed, info
+
+
+def gate_error(rdir: Path, meta: dict, input_sha: str) -> str | None:
+    gate = rdir / "gate.md"
+    if not gate.is_file():
+        if meta.get("risk_tier") == "high" or suggest_risk_tier(read_text(rdir / "input.md"))[0] == "high":
+            return "高风险或阻塞项需要先完成 gate.md"
+        return None
+    fields = parse_fields(read_text(gate))
+    if fields.get("input_sha") != input_sha:
+        return "gate.input_sha 与本轮输入不一致"
+    if fields.get("结论") != "ADMIT":
+        return "Gate 尚未给出 ADMIT"
+    return None
 
 
 def check_assignment_admit(root: Path, rdir: Path) -> dict:
@@ -853,13 +885,27 @@ def check_assignment_admit(root: Path, rdir: Path) -> dict:
         if not re.search(rf"(?m)^#{{1,6}}\s*{re.escape(heading)}", text):
             errors.append(f"缺小节：{heading}")
     input_sha = sha_file(rdir / "input.md") if (rdir / "input.md").is_file() else "NONE"
+    if input_sha == "NONE":
+        return {"ok": False, "errors": ["缺少 input.md"]}
+    confirmed, info = check_round_intent(root, meta, input_sha)
+    if not confirmed:
+        errors.append(info["reason"])
+    gate_problem = gate_error(rdir, meta, input_sha)
+    if gate_problem:
+        errors.append(gate_problem)
+    dispatch = read_dispatch(rdir, "work")
+    if "gate_sha" in dispatch:
+        current_gate = sha_file(rdir / "gate.md") if (rdir / "gate.md").is_file() else "NONE"
+        if current_gate != dispatch["gate_sha"]:
+            errors.append("派工后 Gate 已变更")
     if fields.get("input_sha") not in (None, input_sha):
         errors.append("assignment.input_sha 与 input.md 不一致")
     if meta.get("input_sha") not in (None, input_sha):
         errors.append("meta.input_sha 与 input.md 不一致")
-    proc_path = root / "1_input" / "processed.md"
-    proc = processed_requirements(read_text(proc_path)) if proc_path.is_file() else {}
+    proc = processed_requirements(read_text(rdir / "input.md"))
     active = {rid for rid, v in proc.items() if v["status"] == "ACTIVE"}
+    if not active:
+        errors.append("本轮缺少 ACTIVE 需求")
     listed = set(re.findall(r"\bR\d+\b", strip_html_comments(text)))
     missing = sorted(active - listed)
     if missing:

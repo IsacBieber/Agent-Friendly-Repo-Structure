@@ -7,6 +7,28 @@
 - **Python 3.9+**（`2_tools/harness.py` 仅使用标准库，零 `pip` 依赖）。
 - 设 `<REPO_PATH>` 为本仓库的本地绝对路径。
 
+## 本地 MCP 接入
+
+如果客户端支持 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)，建议一条连接对应一个可信的任务目录。客户端在连接期间复用 Python 进程，不需要启动 HTTP 服务或安装 Python MCP SDK。验证计划选择 pytest、Ruff 等工具时，须在执行命令的 Python 环境中提供相应工具。
+
+在准备使用的那台电脑上，从仓库根目录执行下面一条命令。示例以本仓库作为任务根目录，若任务单独存放，将 `--root .` 改为 `--root "任务目录的绝对路径"`。
+
+```powershell
+python -B 2_tools/workcheck_mcp.py --root . --print-config mcpServers
+```
+
+使用 [OpenCode V2 的本地服务配置](https://opencode.ai/docs/mcp-servers/) 时改用下面的格式。
+
+```powershell
+python -B 2_tools/workcheck_mcp.py --root . --print-config opencode-v2
+```
+
+命令只输出 JSON。把生成的 `workcheck` 项合并到对应客户端的配置中，保留其他服务。重新连接后，调用 `workcheck_status` 核对返回的 `root` 是否正确。路径根据当前解释器、脚本和任务目录生成，换电脑或移动目录后重新生成即可。
+
+如果客户端会给工具名加前缀，按五个 `workcheck_*` 工具的尾部名称识别。MCP 提供工具，`/workcheck` 快捷入口按下一节安装。仅连接 MCP 的窗口可以说“用 WorkCheck 处理这个任务”，要求 Agent 遵循仓库内的 `Agent.md`。
+
+**权限边界**。MCP 只接收固定根目录下的任务调用，验证器仍会执行计划和独立反例指定的本地程序。只接入可信目录和可审核的验证命令。客户端应保留审批提示。服务端校验验收单 ID，用户是否实际授权仍由宿主把关。升级代码后需重启连接。已冻结的旧任务请用对应版本完成，避免混用验证器版本。
+
 ---
 
 ## 一、安装 `/workcheck` 斜杠命令（无需 Skill 系统）
@@ -24,9 +46,12 @@
 Windows PowerShell 示例（安装到 Claude Code）：
 
 ```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\commands" | Out-Null
-(Get-Content -Raw "<REPO_PATH>\commands\workcheck.md") -replace "<REPO_PATH>", "<REPO_PATH>" |
-  Set-Content -Encoding UTF8 "$HOME\.claude\commands\workcheck.md"
+$repoPath = (Resolve-Path -LiteralPath ".").Path
+$target = Join-Path $HOME ".claude\commands"
+New-Item -ItemType Directory -Force -Path $target | Out-Null
+$template = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $repoPath "commands\workcheck.md")
+$template.Replace("<REPO_PATH>", $repoPath) |
+  Set-Content -Encoding UTF8 -LiteralPath (Join-Path $target "workcheck.md")
 ```
 
 ---

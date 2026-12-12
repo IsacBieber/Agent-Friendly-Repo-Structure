@@ -7,6 +7,8 @@
 
 安装步骤见 **[INSTALL.md](INSTALL.md)**，Agent 执行协议见 **[Agent.md](Agent.md)**。
 
+支持常驻本地 MCP 和原有命令行。MCP 连接复用 Python 进程，短需求随派工发送。Work 可以在预检时交接，Check 可以在验证时提交独立反例。自动直通只生成待审单，仍需用户批准才发布。
+
 ---
 
 ## 一、5 层目录结构（唯一状态源）
@@ -19,7 +21,8 @@
   materials/               只读附件材料
 2_tools/
   harness.py               Agent 内部确定性引擎入口（5 个命令：status / dispatch / check / review / decide）
-  harness_lib/             模块化核心库（core / verify / workflow / review）
+  workcheck_mcp.py         本地 stdio MCP 入口和客户端配置生成器
+  harness_lib/             核心逻辑、成对验证和 Agent 工具
 3_runs/
   round_NNN/
     meta.md                轮次身份（含自动风险分级 risk_tier 与冻结锚点）
@@ -47,7 +50,8 @@ commands/
 | 目标 | 底层机制 |
 |---|---|
 | **不错意、真可靠** | **入口意图硬门禁**（没点“开工”落盘 `intent_ack.json` 程序直接拦截 `dispatch`）；Work 与独立 Check 盲审隔离 + **`heldout` 盲测隔离**；流式分块 SHA-256 前后双算防 TOCTOU，`pytest` 自动冻结 `conftest.py` 等夹具 |
-| **执行更省、更快** | **一键建轮（`dispatch --init`）**砍掉 Main 机械建目录与算哈希；`suggest_risk_tier` 自动划分 `low / standard / high`，`low` 风险改 `<=3` 文件可 `--auto-low` 零 LLM 成本直通（高危/失败自动升级）；同层验证并发、跨层短路、`watch_paths` Diff 剪枝与返工负向约束精简续写 |
+| **识别错误放行** | [正反样本验证](2_tools/README.md#反例验证)让同一检查分别处理真实产物和故意写错的副本。独立 Check 先从用户原话推导另一种失败情况，锁定预期后再跑测试。验收和发布都会重核证据。 |
+| **节约重复执行** | 一键建轮、同层并发、跨层短路。低风险任务在原话可核对精确预期、反例验证通过且满足变更限制时可自动直通。只有任务输入和候选快照稳定时才复用已有的机器结果。 |
 | **人话一眼验收** | `REVIEW.md` 顶部只放结论、产物目录、风险预警（删文件/多文件/外部路径）与 `+N/-M` 改动明细，SHA256 折叠在 `<details>` 底部；聊天框只发零哈希 `chat_summary`，确认通过即在 OS 锁内 O(1) 定位并原子发布 |
 
 ---

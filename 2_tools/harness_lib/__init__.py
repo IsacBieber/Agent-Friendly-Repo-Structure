@@ -18,6 +18,7 @@ from .core import (
     clear_sha_cache,
     diff_round_artifacts,
     diff_round_line_stats,
+    ensure_decision_free,
     evidence_key,
     extract_failure_keys,
     extract_reject_feedback,
@@ -27,7 +28,6 @@ from .core import (
     intent_ack_path,
     is_intent_confirmed,
     locked,
-    lookup_ancestor_evidence,
     make_identity,
     must,
     parse_evidence_index,
@@ -63,7 +63,6 @@ from .review import (
     claim_review,
     cmd_decide,
     cmd_review,
-    ensure_decision_free,
     finalize_outcome,
     reset_review_entry,
     review_body,
@@ -80,6 +79,7 @@ from .verify import (
     _v_summarize,
     _v_tool_result,
     latest_verify_summary,
+    lookup_ancestor_evidence,
     run_verify_action,
 )
 from .workflow import (
