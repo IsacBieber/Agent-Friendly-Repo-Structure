@@ -11,6 +11,8 @@
 
 ## 一、安装 `/workcheck` 斜杠命令（无需 Skill 系统）
 
+> 说明：`commands/workcheck.md` 仅是斜杠命令安装模板（不属于运行时状态目录），装进你的客户端命令目录后，任务数据只读写 `1_input ~ 5_release`。
+
 把 `<REPO_PATH>/commands/workcheck.md` 复制到你所用客户端的命令目录，并把文件中的 `<REPO_PATH>` 替换为实际本地路径：
 
 | 客户端 | 目标文件 |
@@ -32,9 +34,9 @@ New-Item -ItemType Directory -Force "$HOME\.claude\commands" | Out-Null
 ## 二、安装后怎么用（全程只在聊天框）
 
 1. 在聊天框输入 **`/workcheck`**。
-2. 没带任务名时，Agent 只会问一句：**“这个任务叫什么名称？”**，填完名称和需求就开始执行。
-3. Agent 自动在后台完成输入留痕、每轮产物隔离、分层机器验证与独立复核，最后把 **60 秒验收单**（`4_review/REVIEW.md`）直接发在聊天框。
-4. 你在聊天框直接回复 **“通过”**（自动发布到 `5_release/release_NNN/`）或 **“打回：具体意见”**（自动追加到 `1_input/raw.md` 开下一轮）。
+2. 没带任务名时，Agent 只会问一句：**“这个任务叫什么名称？”**；填完后 Agent 会发一份 **4 行意图对齐单**，你回复 **“开工”** 才解锁执行。
+3. Agent 自动在后台一键建轮、隔离执行、盲审与盲测验证，最后只把 **结论、产物目录、`4_review/REVIEW.md` 路径与风险提示** 发到聊天框（不贴满屏 SHA256 哈希）。
+4. 你回复 **“通过”**（原子发布到 `5_release/release_NNN/`，多版本自动递增且串联 `supersedes`）或 **“打回：具体意见”**（追加进 `1_input/raw.md` 自动返工）。
 
 ---
 

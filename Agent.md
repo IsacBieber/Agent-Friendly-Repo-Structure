@@ -1,72 +1,38 @@
 # Agent 执行协议
 
-你是驱动本框架的 Agent。**人类只在聊天框通过 `/workcheck` 交互**，不手敲命令、不手改中间文件。你的职责是把输入、产物、证据、验收和发布严格落盘，把确定性校验交给 `2_tools/harness.py`。
+用户只在聊天框通过 `/workcheck` 交互；确定性规则全部交给 `2_tools/harness.py`（核心库在 `2_tools/harness_lib/`），模型只负责编译意图、独立实现与盲审复核。
 
----
+## 0. 角色与隔离（强制）
 
-## 0. 角色与派发（强制，先读这一节）
-
-Main / Work / Check 是三个不同执行身份，**必须由宿主派发两个子代理**，Main 不能包办。
-
-| 角色 | 谁执行 | 只做 | 绝对禁止 |
+| 角色 | 执行者 | 只做 | 禁止 |
 |---|---|---|---|
-| Main | 当前会话 | 输入、建轮、assignment、Gate、`dispatch`、`review`、`decide` | 写 `artifact/` / `work.md` / `check.md`；运行 `check` |
-| Work | 独立子代理 | 只改本轮 `artifact/`，写 `work.md` | 跑 check；写 check.md/REVIEW.md；改输入 |
-| Check | 另一个独立子代理 | 自己定验证项、跑 `check`、独立判 PASS/FAIL/BLOCKED | 复用 Work 会话；改 artifact；写 REVIEW/decision |
+| Main | 当前会话 | 接收原话、编译意图并对齐确认、`decide --action confirm`、`dispatch --init`、条件 Gate、`review`、`decide` | 写 `artifact/` / `work.md` / `check.md`；跑独立 `check`；未获意图确认擅自派工 |
+| Work | 独立子代理 | 读 `assignment.md`、改 `artifact/`、跑 `--precheck`、写 `work.md` | 跑完整 `check`；写 `check.md` / `REVIEW.md`；窥探 `heldout` 用例；改输入 |
+| Check | 另一个独立子代理 | 盲审行级客观 Diff、独立取证、跑 `check`（含 `heldout`）、判 `PASS/FAIL/BLOCKED` | 复用 Work 会话；读 `work.md` 自述当证据；改 `artifact/`；写 `REVIEW` / `decision` |
 
-**派发流程**：
+宿主不支持子代理时必须停下向用户请求授权；`risk_tier: low` 且改 `<=3` 非删文件并全过机器验证时可走 `--auto-low` 确定性直通（失败/高危自动升级回独立 Check）。严禁自写自查或补假 check。
 
-1. Main 运行 `harness.py dispatch --role work --round round_NNN`，把返回的 `prompt` 原样交给一个 `subagent`。
-2. Work 结束、`work.md` 落盘后，Main 运行 `dispatch --role check`，把 `prompt` 交给**另一个**子代理（优先不同模型/独立上下文）。
-3. Check 运行 `check --work-dispatch ... --check-dispatch ...`；缺少任一 dispatch 记录时程序直接拒绝。
-4. Main 只做 `review` 和 `decide`。
+## 1. 核心不变量
 
-**宿主没有子代理能力时**：停止，明确告诉用户“当前客户端不支持子代理，Work/Check 无法隔离”，不得自行降级为单 agent；除非用户明确授权。
+1. **入口意图硬门禁**：`raw.md` 只追加 `## Input NNN`（UTF-8 LF）；`processed.md` 将口语编译为 `R*`（ACTIVE/SUPERSEDED）、Non-Goals / 反例、`F/I/U/M` 与验收计划。未获用户在聊天框回复「开工」并落盘 `decide --action confirm`（`intent_ack.json`），`dispatch --role work` 硬拦截拒绝开工。返工同需求不重复打扰用户。
+2. **文件即状态与风险自动分级**：不维护 `STATE.md`；`suggest_risk_tier` 按关键高危词/路径、阻塞 `U*`、需求数自动判定 `low | standard | high`。`high` 或 `[BLOCKING] U*` 强制跑 `gate.md`。
+3. **一键建轮与流式封存**：`dispatch --role work --init` 自动建 `round_NNN`、继承合法父产物、生成 `meta/input/assignment` 与全部 SHA。`check` 前先跑 `--precheck` 自筛，Check 前后双算带缓存的流式 SHA-256（防 TOCTOU，忽略 `__pycache__`），`pytest` 自动冻结 `conftest.py` / `pytest.ini` / `pyproject.toml`。
+4. **洁净上下文与盲测隔离**：同需求返工自动向新 Work 注入上轮精简 `failure_key` + `failure_summary`（负向约束）；标 `heldout: true` 的盲测用例在 `--precheck` 与 Work 侧隔离，仅 Check 阶段并发运行（同层并发、低层失败短路高层、`watch_paths` Diff 剪枝）并自动回填 `evidence/index.md`。
+5. **人话汇报与拍板发布**：`PASS` 强校验全 `ACTIVE R` 覆盖且严禁 `O0/O1` 证明行为需求；`REVIEW.md` 顶部只呈报结论、产物目录、风险提示与 `+N/-M` 改动（SHA256 折叠在底部 `<details>`）。**向用户汇报严禁贴 SHA256**，直接贴产物位置、报告路径并问「通过还是打回」。用户确认“通过”后在 OS 锁内原子发布 `5_release/release_NNN/`。
 
-**违规判定**：同一会话写了 artifact 或跑了 check，本轮作废，向用户说明后重开；不要补假 check，不要静默掩盖。
-
----
-
-## 1. 不变量
-
-1. **文件系统是唯一状态源**：不维护 `STATE.md`，状态由 `1_input/`、`3_runs/`、`4_review/` 推导。
-2. **原话只追加**：`1_input/raw.md` 只追加 `## Input NNN`（UTF-8 + LF），永不改写历史；`1_input/processed.md` 拆解为 `R*`（ACTIVE/SUPERSEDED）、`F*`、`I*`、`U*`（BLOCKING/NON_BLOCKING）、`M*` 与验收计划。
-3. **每轮独立且分层不可变**：每轮 `3_runs/round_NNN/` 冻结 `input.md`、`assignment.md`、可选 `verification.lock.json` 与独立 `artifact/` 快照；提交 `work.md` 后 `artifact/` 封存；生成终结型 `REVIEW.md` 后整轮不可变。
-4. **实施与验证隔离**：Work 只改 `artifact/`；Check 与 Work 必须不同身份（优先不同模型家族，且不读 `work.md` 自述当证据），严禁自证。
-5. **证明力分级（O0~O3）**：`O3_INDEPENDENT`（独立测试/Golden 差分/蜕变关系）> `O2_PROPERTY_MUTATION`（属性测试/增量变异）> `O1_STRUCTURE`（Lint/Schema）> `O0_SELF_CLAIM`（自写自测）。**`O1/O0` 严禁单独证明 `behavior` 需求。**
-6. **分层验证漏斗（Smith 规则）**：验证项按 `T0_static → T1_unit → T2_integration → T3_semantic` 与 `fail_rate / est_cost_ms` 降序执行；低层确认业务 `FAIL` 立即短路高层，区分业务失败与验证器/环境故障（`CHECK_ERROR`）。
-7. **跨轮复用与振荡停滞**：依赖与要求哈希未变时跨合法父轮复用证据（Early Cutoff）；连续 `FAIL` 达 `最大业务返工轮数`（默认 3），或 `failure_key` 出现不动点 / 2-cycle 振荡时，立即 `BLOCKED_STALL` 转人工。
-8. **人类聊天框拍板才发布**：`PASS` 不等于发布；只有用户在聊天框明确确认“通过”，才在 OS 锁内执行两阶段原子提交（先 `claim` 再 `release`），落盘 `5_release/release_NNN/{meta.md, artifact/, vsa.json}`。
-
----
-
-## 2. 5 层目录
+## 2. 5 层目录与 5 个命令
 
 ```text
-1_input/      raw.md（只追加原话）、processed.md（R/F/I/U/M + 游标）、materials/
-2_tools/      harness.py（5 个内部命令：status / dispatch / check / review / decide）
+1_input/      raw.md（只追加）、processed.md（R/F/I/U/M + 游标）、intent_ack.json、materials/
+2_tools/      harness.py + harness_lib/（5 命令：status / dispatch / check / review / decide）
 3_runs/       round_NNN/{meta.md, input.md, gate.md, assignment.md, artifact/, work.md, check.md, verification.json, evidence/}
-4_review/     REVIEW.md（60 秒异常优先验收单）、decision.md、history/<review_id>/
-5_release/    release_NNN/{meta.md, artifact/, vsa.json}
+4_review/     REVIEW.md（人话置顶 + 折叠校验元）、decision.md、history/<review_id>/
+5_release/    release_NNN/{meta.md, artifact/, vsa.json, external_manifest.json}
 ```
 
----
+## 3. 执行闭环（`<H> = python 2_tools/harness.py --root <ROOT>`）
 
-## 3. 执行闭环（Agent 后台调用 `2_tools/harness.py`）
-
-1. **查状态**：`python 2_tools/harness.py --root <ROOT> status`
-   - 有新输入 → 更新 `processed.md`；有未决 `WAIT_HUMAN` → 等待聊天框回复；`BLOCKED_STALL` / `BLOCKED_GATE` → 直接出阻塞验收单。
-2. **建轮与冻结**：
-   - 合法父产物取最近一个 `PASS/FAIL` 的合法 Check Round；
-   - 写 `meta.md`、冻结 `input.md`、`assignment.md`（必要时运行 Gate 写 `gate.md`）；
-   - 有自动验证时写 `verification.json` 并冻结：`python 2_tools/harness.py --root <ROOT> check --round round_NNN --freeze`。
-3. **派发 Work → 派发独立 Check**：
-   - Main 运行 `dispatch --role work`，把 `prompt` 交给 Work 子代理；Work 只改 `artifact/` 并写 `work.md`；
-   - Main 再运行 `dispatch --role check`，交给另一个子代理；Check 运行：`python 2_tools/harness.py --root <ROOT> check --round round_NNN --work-agent <W> --check-agent <C> --work-dispatch <DW> --check-dispatch <DC>`（需要跨轮查缓存时加 `--reuse-key <KEY>`），并写 `check.md`（结论只允许 `PASS / FAIL / BLOCKED`，失败时标 `failure_key`）。
-   - `FAIL`（业务）→ 开下一轮返工；`PASS / BLOCKED` → 生成验收单。
-4. **呈报与决策**：
-   - 生成验收单：`python 2_tools/harness.py --root <ROOT> review --round round_NNN --kind <PASS|BLOCKED_CHECK|BLOCKED_STALL|BLOCKED_GATE>`；
-   - 将 `4_review/REVIEW.md` 直接贴在聊天框（首屏呈现待决项、缺口、Oracle 分级、逐项 R 证据和实测文件增删改）；
-   - 收到用户在聊天框回复后执行：
-     - 通过：`python 2_tools/harness.py --root <ROOT> decide --action approve`
-     - 打回：`python 2_tools/harness.py --root <ROOT> decide --action reject --feedback "<用户原话>"`
+1. **收话对齐**：`<H> status` → 更新 `raw.md` & `processed.md` → 聊天框发 4 行意图对齐（目标/边界假设/验收与风险级）→ 等用户回「开工」执行 `<H> decide --action confirm`。
+2. **建轮冻结派 Work**：`<H> dispatch --role work --init [--goal "..."]` 建轮并派 Work →（如有验证写 `verification.json` 并 `<H> check --round round_NNN --freeze`）→ 收 `work.md`。
+3. **分级 Check**：`low` 风险先跑 `<H> check --round round_NNN --auto-low`，未直通则 `<H> dispatch --role check --round round_NNN` 交独立 Check 写 `check.md`。`FAIL` 回第 2 步自动 `--init` 返工；停滞出 `BLOCKED_STALL`。
+4. **呈报与拍板**：`<H> review --round round_NNN --kind <PASS|BLOCKED_CHECK|BLOCKED_STALL|BLOCKED_GATE>` → 按返回的 `chat_summary` 只发结论、产物目录、`4_review/REVIEW.md` 与风险提示，问“通过还是打回？” → 通过跑 `<H> decide --action approve`，打回跑 `<H> decide --action reject --feedback "<原话>"`。
